@@ -16,6 +16,7 @@ import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { logger } from "../middleware/logger.js";
 import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec } from "./runtime-skill-cache.js";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -2562,9 +2563,7 @@ async function collectSkillFileBytes(skillDir: string): Promise<{
 }
 
 function contentLooksBinary(bytes: Buffer) {
-  if (bytes.includes(0)) return true;
-  const text = bytes.toString("utf8");
-  return text.includes("\uFFFD");
+  return bytes.includes(0) || !isUtf8(bytes);
 }
 
 function extractMarkdownLinks(markdown: string) {

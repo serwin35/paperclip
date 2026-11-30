@@ -127,6 +127,13 @@ const MAX_URL_LENGTH = 2048;
 // wrapped URL holds only these characters after a trim.
 const URL_CHARS_ONLY_RE = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
 
+// The short authorization URL of the `claude` 2.1.332 CLI: the authorize path with one opaque request id as the
+// whole query (`https://claude.ai/oauth/authorize?<id>`), without the classic OAuth key-value parameters. The CLI
+// keeps the PKCE values and the state on its side and the browser code still comes back through the same prompt,
+// so only the shape of the query changes. The id is URL-safe base64 of a fixed, bounded length; anything with `=`
+// or `&` stays on the classic key-value validator below.
+const SHORT_AUTHORIZE_QUERY_RE = /^\?[A-Za-z0-9_-]{32,128}$/;
+
 // An ANSI Control Sequence Introducer (CSI): the ESC control byte, a `[`, zero
 // or more parameter bytes (0x30-0x3F), zero or more intermediate bytes
 // (0x20-0x2F), and one final byte (0x40-0x7E). The Claude terminal wraps the
@@ -351,7 +358,7 @@ function validateAuthUrl(candidate: string): string | null {
   if (parsed.port !== "" || parsed.hash !== "") return null;
   const pair = `${parsed.origin}${parsed.pathname}`;
   if (!SETUP_TOKEN_AUTH_URLS.includes(pair as (typeof SETUP_TOKEN_AUTH_URLS)[number])) return null;
-  if (!hasValidQuery(parsed)) return null;
+  if (!hasValidQuery(parsed) && !SHORT_AUTHORIZE_QUERY_RE.test(parsed.search)) return null;
   return candidate;
 }
 

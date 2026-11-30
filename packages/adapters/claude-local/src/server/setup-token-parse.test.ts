@@ -794,3 +794,48 @@ describe("parseSetupTokenCredential", () => {
     expect(fixture).toContain(SETUP_TOKEN_PREFIX);
   });
 });
+
+describe("parseSetupTokenPrompt with the 2.1.332 short authorization URL", () => {
+  // Synthetic stand-ins with the real shape: a 43-character URL-safe request id and an OSC 8 hyperlink id.
+  const SHORT_ID = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0fGh2";
+  const SHORT_URL = `https://claude.ai/oauth/authorize?${SHORT_ID}`;
+  const ESC = "\u001b";
+  const BEL = "\u0007";
+
+  // The terminal transcript of `claude` 2.1.332 setup-token, byte for byte in structure: words laid out with
+  // Cursor Horizontal Absolute moves, the URL in an OSC 8 hyperlink plus grey display text, CRLF line ends, and
+  // the input box drawn under the prompt.
+  const transcript = (url: string) =>
+    `${ESC}[1C${ESC}[1ABrowser didn't open?${ESC}[23GUse the URL${ESC}[35Gbelow${ESC}[41Gto${ESC}[44Gsign${ESC}[49Gin` +
+    `${ESC}[52G${ESC}[38;2;153;153;153m(c to copy)${ESC}[39m\r\r\n\r\r\n` +
+    `${ESC}]8;id=1ab23cd;${url}${BEL}${ESC}[38;2;153;153;153m${url}${ESC}[39m${ESC}]8;;${BEL}\r\r\n\r\r\n` +
+    `${ESC}[2GPaste${ESC}[8Gcode${ESC}[13Ghere${ESC}[18Gif${ESC}[21Gprompted\r\r\n` +
+    `${ESC}[2G${ESC}[38;2;177;185;249m╭──────────╮${ESC}[39m\r\r\n` +
+    `${ESC}[2G${ESC}[38;2;177;185;249m│${ESC}[4G${ESC}[39m${ESC}[7m ${ESC}[80G${ESC}[27m${ESC}[38;2;177;185;249m│${ESC}[39m\r\r\n` +
+    `${ESC}[2G${ESC}[38;2;177;185;249m╰──────────╯${ESC}[39m\r\r\n${ESC}[3C${ESC}[2A`;
+
+  it("surfaces the short claude.ai URL and the prompt from the real transcript shape", () => {
+    const result = parseSetupTokenPrompt(transcript(SHORT_URL));
+    expect(result).not.toBeNull();
+    expect(result?.url).toBe(SHORT_URL);
+    expect(result?.prompt).toBe(SETUP_TOKEN_PROMPT);
+  });
+
+  it("surfaces the short URL from plain text without the hyperlink", () => {
+    const text = [PREAMBLE_LINE, SHORT_URL, "", PROMPT_LINE].join("\n");
+    expect(parseSetupTokenPrompt(text)?.url).toBe(SHORT_URL);
+  });
+
+  it.each([
+    ["a too-short id", "https://claude.ai/oauth/authorize?Ab3dEf6h"],
+    ["an id with a key-value pair", `https://claude.ai/oauth/authorize?${SHORT_ID}=1`],
+    ["an id plus another parameter", `https://claude.ai/oauth/authorize?${SHORT_ID}&x=1`],
+    ["an id with characters outside URL-safe base64", `https://claude.ai/oauth/authorize?${SHORT_ID}.~`],
+    ["another path", `https://claude.ai/oauth/other?${SHORT_ID}`],
+    ["another host", `https://claude.example/oauth/authorize?${SHORT_ID}`],
+    ["a plain http URL", `http://claude.ai/oauth/authorize?${SHORT_ID}`],
+    ["an API-key-shaped id", "https://claude.ai/oauth/authorize?sk-ant-api03-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7"],
+  ])("rejects %s", (_label, url) => {
+    expect(parseSetupTokenPrompt(transcript(url))).toBeNull();
+  });
+});

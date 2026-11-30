@@ -55,7 +55,9 @@ const sourceTables: Record<Kind, SQL> = {
 
 // Each source is one table read. `id` is the source row's uuid primary key and
 // `source_id` is its text form. `where` holds the source's own eligibility.
-type Source = { from: SQL; id: SQL; companyId: SQL; activityAt: SQL; issueId: SQL; where: SQL };
+// `issueIn` replaces `issueId in (...)` where that form cannot use an index.
+type Source = { from: SQL; id: SQL; companyId: SQL; activityAt: SQL; issueId: SQL; where: SQL;
+  issueIn?: (issueIds: SQL, companyId: string | null | undefined) => SQL };
 const sources: Record<Kind, Source> = {
   decision: { from: sql`decisions d`, id: sql`d.id`, companyId: sql`d.company_id`, activityAt: sql`d.updated_at`,
     issueId: sql`d.origin_issue_id::text`, where: sql`d.status = 'open'` },
@@ -74,6 +76,17 @@ const sources: Record<Kind, Source> = {
   failed_run: { from: sql`heartbeat_runs r`, id: sql`r.id`, companyId: sql`r.company_id`,
     activityAt: sql`coalesce(r.finished_at, r.updated_at, r.created_at)`,
     issueId: sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`,
+    // Equal to `issueId in (...)`. Each half matches one expression index on
+    // heartbeat_runs, and the snapshot is tested only in this subquery, so the
+    // planner cannot apply the test to every exhausted run it reads by id.
+    issueIn: (issueIds, companyId) => {
+      const company = companyId == null ? sql`` : sql`m.company_id = ${companyId}::uuid and `;
+      return sql`r.id in (
+        select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' in (${issueIds})
+        union all
+        select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' is null
+          and m.context_snapshot->>'taskId' in (${issueIds}))`;
+    },
     where: sql`r.status in ('failed', 'timed_out') and exists (
       select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
         and e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)})` },
@@ -95,7 +108,11 @@ export const ATTENTION_RETENTION_KIND_ORDER: readonly Kind[] = [...kinds].sort()
 /** One page of retention candidates in (source_kind, source_id) order.
  * Each kind is read in its own branch with every filter pushed into it and is
  * limited to one page, so a page reads at most one page per kind instead of
- * every candidate of every kind in every company. */
+ * every candidate of every kind in every company.
+ * A branch first selects the page of ids and then reads the source columns for
+ * those ids only. PostgreSQL computes a select list before it sorts and limits,
+ * so selecting them in the paged query would read `context_snapshot`, a large
+ * out-of-line value, for every exhausted run instead of for one page. */
 function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: string | undefined, issueIds: string[]): SQL | null {
   const selected = ATTENTION_RETENTION_KIND_ORDER.filter(kind => (!scope.sourceKind || scope.sourceKind === kind)
     && (!issueIds.length || !["budget_alert", "agent_error_alert"].includes(kind))
@@ -107,17 +124,22 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
     if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
     if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
-    if (issueIds.length) conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
+    if (issueIds.length) {
+      const ids = sql.join(issueIds.map(id => sql`${id}`), sql`, `);
+      conditions.push(source.issueIn?.(ids, scope.companyId) ?? sql`${source.issueId} in (${ids})`);
+    }
     // Blocker attention re-reads retention for its terminal source in eligible().
     if (kind !== "blocker_attention") conditions.push(sql`(retention.id is null or retention.keep = false) and retention.archived_at is null`);
     if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
     const retention = kind === "blocker_attention" ? sql`` : sql`left join decision_retention retention on retention.company_id = ${source.companyId}
       and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
-    return sql`(select ${kind}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
+    return sql`(select ${kind}::text as source_kind, page.id::text as source_id, ${source.companyId} as company_id,
         ${source.activityAt} as activity_at, ${source.issueId} as issue_id
-      from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
-      where ${sql.join(conditions, sql` and `)}
-      order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE})`;
+      from (select ${source.id} as id
+        from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
+        where ${sql.join(conditions, sql` and `)}
+        order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE}) page
+      inner join ${source.from} on ${source.id} = page.id)`;
   });
   return sql`with source_candidates(source_kind, source_id, company_id, activity_at, issue_id) as (${sql.join(branches, sql` union all `)})
     select s.source_kind as "sourceKind", s.source_id as "sourceId", s.company_id as "companyId",

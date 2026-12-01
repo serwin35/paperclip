@@ -139,4 +139,42 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await canRetryStoppedRun(db, changed)).toBe(false);
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
   });
+
+  /** Counts the reads of whole heartbeat_runs rows, the ones that fetch every snapshot and result from TOAST. */
+  function countingWholeRunReads(target: Db) {
+    const reads = { wholeRuns: 0 };
+    const counted = new Proxy(target, { get(source, property, receiver) {
+      if (property !== "select") return Reflect.get(source, property, receiver);
+      return (...fields: unknown[]) => {
+        const builder = (source.select as (...selected: unknown[]) => { from: (table: unknown) => unknown })(...fields);
+        if (fields.length > 0) return builder;
+        return { from: (table: unknown) => { if (table === heartbeatRuns) reads.wholeRuns += 1; return builder.from(table); } };
+      };
+    } }) as Db;
+    return { counted, reads };
+  }
+
+  it("decides settled runs with a recorded process without reading whole run rows", async () => {
+    const { agent, run } = await fixture();
+    // A finished run keeps its process identity. The process is long gone.
+    await db.update(heartbeatRuns).set({ status: "failed", processPid: 2_000_000_000, processGroupId: 2_000_000_000,
+      processStartedAt: new Date("2000-01-01T00:00:00Z"), controllerLeaseExpiresAt: null }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(heartbeatRuns).values(Array.from({ length: 3 }, () => ({ companyId: run.companyId, agentId: agent.id,
+      status: "succeeded", invocationSource: "on_demand", runtimeMode: "legacy", processPid: 2_000_000_001, processGroupId: 2_000_000_001,
+      startedAt: new Date("2000-01-01T00:00:00Z"), finishedAt: new Date("2000-01-01T00:00:01Z"),
+      contextSnapshot: { issueId: randomUUID() }, resultJson: { summary: "done" } })));
+    const { counted, reads } = countingWholeRunReads(db);
+    expect(await agentExecutionsHaveStopped(counted, [agent.id])).toBe(true);
+    expect(reads.wholeRuns).toBe(0);
+  });
+
+  it("reads whole rows once for all cancelled runs that need stop proof", async () => {
+    const { agent, run } = await fixture();
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null }).where(eq(heartbeatRuns.id, run.id));
+    const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...copy } = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0];
+    await db.insert(heartbeatRuns).values([copy, copy]);
+    const { counted, reads } = countingWholeRunReads(db);
+    expect(await agentExecutionsHaveStopped(counted, [agent.id])).toBe(await agentExecutionsHaveStopped(db, [agent.id]));
+    expect(reads.wholeRuns).toBe(1);
+  });
 });

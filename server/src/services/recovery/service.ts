@@ -3649,12 +3649,20 @@ export function recoveryService(
   async function latestRecoveryActionRun(
     action: typeof issueRecoveryActions.$inferSelect,
   ) {
+    // A repair run always carries its source issue (scheduleDispositionRepairAttempt
+    // writes issueId and taskId). The issue predicate lets the lookup use the
+    // per-issue snapshot indexes. Without it nothing indexes recoveryActionId,
+    // so every call detoasted the snapshot of each run in the company.
     return db
       .select()
       .from(heartbeatRuns)
       .where(
         and(
           eq(heartbeatRuns.companyId, action.companyId),
+          or(
+            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${action.sourceIssueId}`,
+            sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${action.sourceIssueId}`,
+          ),
           sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
         ),
       )

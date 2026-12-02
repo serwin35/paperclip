@@ -6,6 +6,8 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { listProcessTable, type ProcessTableRow } from "./process-table.js";
+import { recordedGroupBelongsToRun } from "./run-process-group-liveness.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -39,6 +41,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!observed || !coordinator.controllerProcessStartedAt ||
         new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return "native_controller_alive";
   }
+  let processTable: Promise<ProcessTableRow[] | null> | undefined;
   for (const run of runs) {
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "run_controller_lease_held";
@@ -55,6 +58,11 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         processAlive = false;
         if (run.processGroupId === run.processPid) groupAlive = false;
       }
+    }
+    // The recorded group id is live, its recorded process is not: ids are reused.
+    if (groupAlive && !processAlive) {
+      processTable ??= listProcessTable().catch(() => null);
+      groupAlive = recordedGroupBelongsToRun(run, await processTable);
     }
     if (processAlive || groupAlive) return "run_process_alive";
     if (run.status !== "cancelled" || !run.startedAt) continue;

@@ -14264,6 +14264,82 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
+  // Provider-limit waits re-queued the same work with no attempt cap, leaving
+  // 61-64 automatic retry hops between a task's source and its queued run.
+  async function seedAutomaticRetryChain(
+    source: Awaited<ReturnType<typeof seedCommittedChatControlStop>>,
+    hops: number,
+  ) {
+    let parentId = source.runId;
+    for (let hop = 0; hop < hops; hop++)
+      parentId = (await seedChatAutomaticChild(source, { parentId, status: "succeeded" })).runId;
+    return seedChatAutomaticChild(source, { parentId });
+  }
+
+  it("follows automatic retry hops past the ancestry budget to the source's chat close", async () => {
+    const source = await seedCommittedChatControlStop();
+    const child = await seedAutomaticRetryChain(source, 70);
+    expect(
+      (await readChatControlRecoveryStop(db, chatStopScope(source, child.runId))).kind,
+    ).toBe("stopped");
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, child.runId));
+    expect(row).toMatchObject({ status: "cancelled", errorCode: CHAT_CONTROL_RECOVERY_STOP_CODE, startedAt: null });
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it("starts a run whose connection-pool wait expired with no pool, behind a retry chain longer than the ancestry budget", async () => {
+    const source = await seedCommittedChatControlStop();
+    await db
+      .update(chatPublications)
+      .set({ state: "pending" })
+      .where(eq(chatPublications.id, source.publicationId));
+    const child = await seedAutomaticRetryChain(source, 70);
+    await db
+      .update(heartbeatRuns)
+      .set({ scheduledRetryReason: "ai_connection_pool_wait", scheduledRetryAttempt: 70,
+        scheduledRetryAt: new Date(Date.now() - 60_000) })
+      .where(eq(heartbeatRuns.id, child.runId));
+    await db.update(issues).set({ executionRunId: child.runId }).where(eq(issues.id, source.issueId));
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, source.issueId));
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, provider: "test", model: "test-model" };
+    });
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, child.runId));
+    expect(row).toMatchObject({ status: "succeeded", errorCode: null });
+    expect(row?.startedAt).not.toBeNull();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, source.issueId));
+    expect(issue?.executionRunId).not.toBe(child.runId);
+  }, 60_000);
+
+  it.each([false, true])("fails a run whose unresolved claim deferral expired and frees its issue (queued comments: %s)", async (comments) => {
+    const source = await seedCommittedChatControlStop();
+    await db
+      .update(chatPublications)
+      .set({ state: "pending" })
+      .where(eq(chatPublications.id, source.publicationId));
+    const child = await seedChatAutomaticChild(source, { comments });
+    await db
+      .update(heartbeatRuns)
+      .set({ retryOfRunId: child.runId, scheduledRetryAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000) })
+      .where(eq(heartbeatRuns.id, child.runId));
+    await db.update(issues).set({ executionRunId: child.runId }).where(eq(issues.id, source.issueId));
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, child.runId));
+    expect(row).toMatchObject({ status: "failed", errorCode: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, startedAt: null });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, source.issueId));
+    expect(issue?.executionRunId).toBeNull();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+  });
+
   it("does not confuse inherited warm-runner metadata with dispatch of the new child", async () => {
     const source = await seedCommittedChatControlStop();
     await db
@@ -14659,13 +14735,21 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
   it("defers exhausted automatic ancestry without claiming a close or launching work", async () => {
     const source = await seedCommittedChatControlStop();
     let parentId = source.runId;
-    for (let index = 0; index < 64; index++)
+    // Retry hops do not spend the ancestry budget; continuations that name no
+    // retry source and must look up the task's previous run do.
+    const base = Date.now();
+    for (let index = 0; index < 64; index++) {
       parentId = (
         await seedChatAutomaticChild(source, {
           parentId,
           status: index === 63 ? "queued" : "succeeded",
         })
       ).runId;
+      await db
+        .update(heartbeatRuns)
+        .set({ retryOfRunId: null, createdAt: new Date(base + (index + 1) * 1_000) })
+        .where(eq(heartbeatRuns.id, parentId));
+    }
     expect(
       (await readChatControlRecoveryStop(db, chatStopScope(source, parentId)))
         .kind,

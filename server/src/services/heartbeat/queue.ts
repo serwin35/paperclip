@@ -392,6 +392,13 @@ const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
+// Claim defers a run whose automatic source is unresolved, so a pending chat
+// close can commit first. Past this bound the claim gate fails the run instead
+// of letting it hold its issue's execution forever.
+const CHAT_CONTROL_UNRESOLVED_CLAIM_DEFERRAL_MS = 24 * 60 * 60 * 1000;
+function withinUnresolvedClaimDeferral(run: { scheduledRetryAt: Date | null; createdAt: Date }) {
+  return Date.now() - (run.scheduledRetryAt ?? run.createdAt).getTime() < CHAT_CONTROL_UNRESOLVED_CLAIM_DEFERRAL_MS;
+}
 function dailyLimitConversationRefusal(cap: { reason: string; observed: number; limit: number }) {
   // No receipt is written, so the person's message stays owed in the outbox
   // until the limit resets (agent-conversations.ts conversationDeliveryHold).
@@ -792,7 +799,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        if (
+          proof.kind === "unresolved" &&
+          stage === "claim" &&
+          withinUnresolvedClaimDeferral(current)
+        ) {
+          logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
+            reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE }, "claimQueuedRun: queued run kept queued until its automatic ancestry resolves");
+          return null;
+        }
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped
@@ -1577,8 +1592,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   },
                   true,
                 );
-                if (proof.kind === "unresolved")
+                if (proof.kind === "unresolved") {
+                  // Past the deferral the generic claim gate fails the run.
+                  if (!withinUnresolvedClaimDeferral(lockedRun)) return null;
+                  logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
+                    reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE }, "claimQueuedRun: queued run kept queued until its automatic ancestry resolves");
                   return { kind: "stale" as const, run: null };
+                }
                 if (proof.kind === "stopped") {
                   const error =
                     "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the Board.";

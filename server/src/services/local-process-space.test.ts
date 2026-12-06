@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { observeLinuxKernelBoot, readLocalKernelBoot, localKernelRestarted } from "./local-process-space.js";
+import { observeDarwinKernelBoot, observeLinuxKernelBoot, readLocalKernelBoot, localKernelRestarted } from "./local-process-space.js";
 
 const observations = vi.hoisted(() => ({ read: vi.fn(), link: vi.fn(), command: vi.fn() }));
 vi.mock("node:fs", () => ({ readFileSync: observations.read, readlinkSync: observations.link }));
@@ -83,5 +83,52 @@ describe("local Linux kernel evidence", () => {
     expect(localKernelRestarted(undefined, space(), current, space(nextBoot))).toBe(false);
     expect(readLocalKernelBoot({ ...current, schema: "paperclip.local_kernel.v2" }, space(nextBoot))).toBeNull();
     expect(readLocalKernelBoot(current, "remote")).toBeNull();
+  });
+});
+
+describe("local Darwin kernel evidence", () => {
+  const platformUuid = "B2A094BD-DF43-50DA-8D1E-4C2F6A7B9E10";
+  const ioreg = (uuid: string) => `+-o J616sAP  <class IOPlatformExpertDevice>\n    {\n      "IOPlatformSerialNumber" = "X"\n      "IOPlatformUUID" = "${uuid}"\n    }\n`;
+  const darwinSpace = (host: string, kernel: string) => createHash("sha256").update([host, kernel].join("\0")).digest("hex").slice(0, 32);
+  const observe = (host: string, kernel: string) => observeDarwinKernelBoot(darwinSpace(host, kernel), host, kernel.toUpperCase());
+
+  beforeEach(() => observations.command.mockImplementation((file: string) =>
+    file === "/usr/sbin/ioreg" ? ioreg(platformUuid) : ""));
+
+  it("recognizes a reboot of the same Mac, also when Bonjour renamed the host", () => {
+    const old = observe("mac-4.local", boot);
+    expect(old).toMatchObject({ kernelBootId: boot, processSpace: darwinSpace("mac-4.local", boot) });
+    expect(observations.command).toHaveBeenCalledExactlyOnceWith("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], expect.any(Object));
+    expect(JSON.stringify(old)).not.toContain(platformUuid.toLowerCase());
+    expect(localKernelRestarted(old, darwinSpace("mac-4.local", boot),
+      observe("mac-4.local", nextBoot), darwinSpace("mac-4.local", nextBoot))).toBe(true);
+    expect(localKernelRestarted(old, darwinSpace("mac-4.local", boot),
+      observe("mac-5.local", nextBoot), darwinSpace("mac-5.local", nextBoot))).toBe(true);
+  });
+
+  it("does not treat the same boot as a reboot", () => {
+    const space = darwinSpace("mac.local", boot);
+    expect(localKernelRestarted(observe("mac.local", boot), space, observe("mac.local", boot), space)).toBe(false);
+  });
+
+  it("does not infer a reboot on another Mac", () => {
+    const old = observe("mac.local", boot);
+    observations.command.mockReturnValue(ioreg("44444444-4444-4444-8444-444444444444"));
+    expect(localKernelRestarted(old, darwinSpace("mac.local", boot),
+      observe("mac.local", nextBoot), darwinSpace("mac.local", nextBoot))).toBe(false);
+  });
+
+  it.each(["", "00000000-0000-0000-0000-000000000000", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", "malformed"])(
+    "rejects unusable platform identity %j", uuid => {
+      observations.command.mockReturnValue(ioreg(uuid));
+      expect(observe("mac.local", boot)).toBeNull();
+    });
+
+  it("fails closed when ioreg is unavailable or the boot does not match the process space", () => {
+    expect(observeDarwinKernelBoot(darwinSpace("mac.local", boot), "mac.local", nextBoot)).toBeNull();
+    expect(observeDarwinKernelBoot(darwinSpace("mac.local", boot), "", boot)).toBeNull();
+    expect(observeDarwinKernelBoot(darwinSpace("mac.local", boot), "mac.local", "not-a-boot")).toBeNull();
+    observations.command.mockImplementation(() => { throw new Error("ioreg timed out"); });
+    expect(observe("mac.local", boot)).toBeNull();
   });
 });

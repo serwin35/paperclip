@@ -60,6 +60,32 @@ export function observeLinuxKernelBoot(processSpace: string, host: string): Loca
   }
 }
 
+/**
+ * macOS has no PID namespaces: one kernel boot (`kern.bootsessionuuid`, read
+ * once by the process-space hash and passed in here) is one PID space. The
+ * hardware platform UUID names the machine across boots. The hostname is left
+ * out of the machine hash: without a set HostName, `os.hostname()` follows the
+ * Bonjour LocalHostName, which macOS renames on a network name conflict
+ * ("-2", "-3"), so a reboot could otherwise lose its proof. Two Macs never
+ * share a platform UUID; a cloned macOS VM bundle can, and two such clones
+ * serving one instance would prove each other's live children gone. An
+ * unreadable or invalid identity supplies no proof.
+ */
+export function observeDarwinKernelBoot(processSpace: string, host: string, bootSession: string): LocalKernelBoot | null {
+  try {
+    const registry = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+      encoding: "utf8", timeout: 1_500, maxBuffer: 65_536, windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] });
+    const platformUuid = /"IOPlatformUUID"\s*=\s*"([0-9a-f-]+)"/i.exec(registry)?.[1]?.toLowerCase() ?? "";
+    const kernelBootId = bootSession.trim().toLowerCase();
+    if (!host || !validUuid(platformUuid) || !validUuid(kernelBootId) || digest([host, kernelBootId]) !== processSpace) return null;
+    return { schema: "paperclip.local_kernel.v1", machineHash: digest(["darwin", platformUuid]),
+      kernelBootId, processSpace };
+  } catch {
+    return null;
+  }
+}
+
 export function localKernelRestarted(oldValue: unknown, oldSpace: string | null | undefined,
   currentValue: unknown, currentSpace: string): boolean {
   const old = readLocalKernelBoot(oldValue, oldSpace), current = readLocalKernelBoot(currentValue, currentSpace);

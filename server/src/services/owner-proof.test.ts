@@ -227,6 +227,52 @@ describe("proveOwnerGone: local owners", () => {
   });
 });
 
+describe("proveOwnerGone: local kernel restart evidence", () => {
+  const previousSpace = "c".repeat(32), currentSpace = "d".repeat(32);
+  const thisMachine = "a".repeat(32), otherMachine = "b".repeat(32);
+  const previousBoot = "11111111-1111-4111-8111-111111111111", currentBoot = "22222222-2222-4222-8222-222222222222";
+  const evidence = (processSpace: string, kernelBootId: string, machineHash = thisMachine) =>
+    ({ schema: "paperclip.local_kernel.v1" as const, machineHash, kernelBootId, processSpace });
+  const child = (overrides: Partial<LocalOwnerStamp> = {}) => stamp({ host: null, bootId: null,
+    processSpace: previousSpace, processGroupId: 4242, localKernelBoot: evidence(previousSpace, previousBoot), ...overrides });
+
+  it("keeps judging a child by its PID in the same boot", async () => {
+    const sameBoot = child({ processSpace: currentSpace, localKernelBoot: evidence(currentSpace, currentBoot) });
+    const here = probe({ processSpace: currentSpace, localKernelBoot: evidence(currentSpace, currentBoot) });
+    expect(await proveOwnerGone(sameBoot, here)).toEqual({ verdict: "gone", reason: "pid_dead" });
+    expect(await proveOwnerGone(sameBoot, { ...here, pidExists: () => true, processGroupExists: () => true,
+      readStartedAt: async () => new Date(STARTED) })).toEqual({ verdict: "alive", reason: "pid_alive" });
+  });
+
+  it("proves a child gone after this machine rebooted, even with its PID reused", async () => {
+    expect(await proveOwnerGone(child(), probe({ processSpace: currentSpace, alive: [4242], groups: [4242],
+      localKernelBoot: evidence(currentSpace, currentBoot) }))).toEqual({ verdict: "gone", reason: "kernel_restarted" });
+  });
+
+  it("never proves a child on another machine gone", async () => {
+    expect(await proveOwnerGone(child(), probe({ processSpace: currentSpace,
+      localKernelBoot: evidence(currentSpace, currentBoot, otherMachine) })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+  });
+
+  it("never proves a child in another PID namespace of the same boot gone", async () => {
+    expect(await proveOwnerGone(child(), probe({ processSpace: currentSpace,
+      localKernelBoot: evidence(currentSpace, previousBoot) })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+  });
+
+  it("keeps a stamp saved without kernel evidence unprovable across boots", async () => {
+    expect(await proveOwnerGone(child({ localKernelBoot: undefined }), probe({ processSpace: currentSpace,
+      localKernelBoot: evidence(currentSpace, currentBoot) })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+  });
+
+  it("never proves a reboot when this server could not observe its own machine", async () => {
+    expect(await proveOwnerGone(child(), probe({ processSpace: currentSpace })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+  });
+});
+
 describe("proveOwnerGone: replaced platform deployment", () => {
   const worker = { provider: "railway" as const, projectId: "project", environmentId: "env", serviceId: "service", deploymentId: "old" };
   const current = (overrides: Partial<typeof worker> = {}, exclusiveVolume = true) =>

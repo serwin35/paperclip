@@ -3856,6 +3856,25 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(mockAdapterExecute).not.toHaveBeenCalled();
     });
 
+    it("keeps holding a child whose controller recorded no kernel evidence across a kernel restart", async () => {
+      const previous = "c".repeat(32), current = "d".repeat(32);
+      vi.spyOn(controllerIdentity, "currentProcessSpaceHash").mockReturnValue(current);
+      vi.spyOn(controllerIdentity, "currentLocalKernelBoot").mockReturnValue({ schema: "paperclip.local_kernel.v1",
+        machineHash: "a".repeat(32), kernelBootId: "22222222-2222-4222-8222-222222222222", processSpace: current });
+      const owner = { bootId: randomUUID(), pid: process.pid, hostHash: previous,
+        processStartedAt: new Date(Date.now() - 600_000).toISOString() };
+      const fixture = await seedInterruptibleRun({ alreadyRetried: false, owner: "replaced_server",
+        controllerBootId: owner.bootId, controllerProcess: owner });
+      await db.update(heartbeatRuns).set({ processPid: process.pid, processHostHash: previous,
+        processStartedAt: new Date(owner.processStartedAt) }).where(eq(heartbeatRuns.id, fixture.runId));
+      await heartbeatService(db).reapOrphanedRuns();
+      const held = await heartbeatService(db).getRun(fixture.runId);
+      expect(held).toMatchObject({ status: "running", errorCode: "process_detached" });
+      expect(held?.error).toContain("(different_process_space)");
+      expect(await successorsOf(fixture.companyId, fixture.runId)).toEqual([]);
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    });
+
     it.each([
       { name: "a first attempt", alreadyRetried: false },
       { name: "a run that was already the last automatic retry", alreadyRetried: true },

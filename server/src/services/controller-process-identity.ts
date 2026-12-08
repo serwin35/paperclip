@@ -1,3 +1,4 @@
+import { observeDarwinKernelBoot, observeLinuxKernelBoot, readLocalKernelBoot, type LocalKernelBoot } from "./local-process-space.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
@@ -13,7 +14,7 @@ import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/n
  */
 export type ControllerDeployment = { worker: WorkspaceWorker; exclusiveVolume: boolean; volumeId: string | null };
 export type ControllerProcess = {
-  bootId: string; pid: number; hostHash: string; processStartedAt: string | null; deployment?: ControllerDeployment;
+  bootId: string; pid: number; hostHash: string; processStartedAt: string | null; deployment?: ControllerDeployment; localKernelBoot?: LocalKernelBoot;
 };
 
 export function currentControllerDeployment(env: NodeJS.ProcessEnv = process.env): ControllerDeployment | null {
@@ -52,6 +53,8 @@ function readDeployment(value: unknown): ControllerDeployment | null {
  */
 const bootId = randomUUID();
 export const UNKNOWN_PROCESS_SPACE = "unknown";
+/** The Darwin kernel boot read by `processSpaceHash`, reused by the kernel-boot proof without a second read. */
+let darwinBootSession: string | null = null;
 
 /**
  * Names the space in which PIDs are comparable: one kernel boot and, on Linux,
@@ -74,6 +77,7 @@ function processSpaceHash(): string {
       }).trim().toLowerCase();
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootSession)) return UNKNOWN_PROCESS_SPACE;
       parts.push(bootSession);
+      darwinBootSession = bootSession;
     } else {
       return UNKNOWN_PROCESS_SPACE;
     }
@@ -85,6 +89,11 @@ function processSpaceHash(): string {
 }
 
 const hostHash = processSpaceHash();
+const localKernelBoot = process.platform === "linux" ? observeLinuxKernelBoot(hostHash, hostname())
+  : process.platform === "darwin" && darwinBootSession ? observeDarwinKernelBoot(hostHash, hostname(), darwinBootSession) : null;
+export function currentLocalKernelBoot(): LocalKernelBoot | undefined {
+  return localKernelBoot ? { ...localKernelBoot } : undefined;
+}
 
 /** OS-observed start time of any PID (epoch ms), or null when it cannot be read. */
 export async function observedProcessStartedAt(pid: number): Promise<number | null> {
@@ -149,7 +158,7 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
   const iso = startedAt === null ? null : new Date(startedAt).toISOString();
   resolvedProcessStartedAt = iso;
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: iso, ...deploymentField() };
+  return { bootId, pid: process.pid, hostHash, processStartedAt: iso, ...deploymentField(), ...(localKernelBoot ? { localKernelBoot } : {}) };
 }
 
 /**
@@ -160,7 +169,7 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
  */
 export function currentControllerProcessStamp(): ControllerProcess {
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField(), ...(localKernelBoot ? { localKernelBoot } : {}) };
 }
 
 export function readControllerProcess(value: unknown): ControllerProcess | null {
@@ -169,9 +178,10 @@ export function readControllerProcess(value: unknown): ControllerProcess | null 
   if (typeof record.bootId !== "string" || typeof record.hostHash !== "string" ||
       typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) return null;
   const deployment = readDeployment(record.deployment);
+  const localKernelBoot = readLocalKernelBoot(record.localKernelBoot, record.hostHash);
   return { bootId: record.bootId, pid: record.pid, hostHash: record.hostHash,
     processStartedAt: typeof record.processStartedAt === "string" ? record.processStartedAt : null,
-    ...(deployment ? { deployment } : {}) };
+    ...(deployment ? { deployment } : {}), ...(localKernelBoot ? { localKernelBoot } : {}) };
 }
 
 /**

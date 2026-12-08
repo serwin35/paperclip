@@ -341,6 +341,33 @@ callbacks without starting work. The service supplies its shutdown flag callback
 and shared execution sets so separate service instances keep the same ownership
 and shutdown barriers. Cleanup single-flight state stays at module scope.
 Keep recovery policy changes separate from retry scheduling and execution changes.
+Local Linux controller stamps can also carry `paperclip.local_kernel.v1`
+evidence. It binds the existing process-space hash to a kernel boot and an
+independent host identity. WSL uses the Windows host MachineGuid, not just the
+Linux machine-id that a distro export can copy. The read uses the standard
+Windows registry tool through WSL interop, with a 1.5-second timeout. Native
+Linux uses a readable DMI product UUID. Other containers and hosts without
+usable identity supply no cross-boot proof. Identity is observed once per server
+process; this adds no background scan.
+
+macOS stamps carry the same evidence. macOS has no PID namespaces, so the kernel
+boot (`kern.bootsessionuuid`, already read for the process-space hash) is the
+whole PID space. The machine is named by the hardware `IOPlatformUUID`, read
+once with `ioreg` and a 1.5-second timeout. The hostname is not part of the
+macOS machine identity: without a set HostName it follows the Bonjour
+LocalHostName, which macOS renames on a network name conflict. Two Macs never
+share a platform UUID. A cloned macOS VM bundle can, so two servers of one
+instance must not run on clones of one VM.
+
+When saved and current evidence identify the same host but different kernel
+boots, the shared owner prover returns `kernel_restarted`. All processes and
+process groups in the old kernel have stopped. A local child inherits this
+proof only when its recorded process-space hash matches its controller's hash.
+The existing recovery path then applies its normal task eligibility, Stop,
+budget, admission and bounded continuation checks. No new retry lane is added.
+Previous-release stamps keep their exact hash and existing same-boot behavior.
+They do not gain cross-boot proof retrospectively. Native coordinator records
+without the additional JSON evidence retain their existing recovery behavior.
 
 Heartbeat coordinates wakeup dispatch, queued-run claims, daily heartbeat caps,
 concurrency and priority checks, timer admission, and native status wake intents

@@ -11,11 +11,11 @@ import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
 import { paperclipHumanAvatarUrl } from "@/lib/issue-chat-human-author";
-import { useCallback, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
 import { useEmailComment } from "@/components/EmailMessageCard";
-import type { IssueAttachment } from "@paperclipai/shared";
+import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
-import { cn } from "@/lib/utils";
+import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -46,6 +46,8 @@ import {
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
+import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
@@ -65,8 +67,6 @@ interface TaskChatBubbleProps {
    * Supplied by TaskChatThreadView when `item.attachedTurn` is set.
    */
   attachedTurn?: ReactNode;
-  /** New-runner Worked header, rendered above the durable final response. */
-  beforeTurn?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -87,6 +87,8 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+
 export function TaskChatAgentIdentity({
   agentName,
   agentIcon,
@@ -96,6 +98,7 @@ export function TaskChatAgentIdentity({
   agentIcon?: string | null;
   agent?: AvatarAgent;
 }) {
+  const taskAgents = useContext(TaskTranscriptAgents);
   const identity = (
     <>
       <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
@@ -103,18 +106,19 @@ export function TaskChatAgentIdentity({
     </>
   );
   const className = "flex items-center gap-2 px-1";
-  return agent?.id ? (
+  if (!agent?.id) {
+    return <span className={className} data-testid="task-chat-agent-identity">{identity}</span>;
+  }
+  const member = taskAgents?.get(agent.id);
+  const agentRef = member && member.status !== "terminated" ? agentRouteRef(member) : agent.id;
+  return (
     <Link
-      to={agentDetailHref(agent.id)}
+      to={taskAgents ? `/chats/${encodeURIComponent(agentRef)}` : agentDetailHref(agent.id)}
       className={cn(className, "no-underline hover:no-underline")}
       data-testid="task-chat-agent-identity"
     >
       {identity}
     </Link>
-  ) : (
-    <span className={className} data-testid="task-chat-agent-identity">
-      {identity}
-    </span>
   );
 }
 
@@ -149,6 +153,38 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
   );
 }
 
+export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, children }: {
+  item: TaskChatMessageItem;
+  text?: string;
+  testId?: string;
+  onImageClick?: (src: string) => void;
+  children?: ReactNode;
+}) {
+  const human = item.author === "human";
+  const ownMessage = human && item.isCurrentUser === true;
+  const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
+  return (
+    <div
+      data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
+      data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
+        && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
+      data-testid={testId ?? (human ? "task-chat-human-bubble" : "task-chat-agent-bubble")}
+      className={cn(
+        "min-w-0 max-w-full break-words py-2 text-sm",
+        ownMessage
+          ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
+          : "w-full bg-transparent px-1 text-foreground",
+      )}
+    >
+      <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
+        softBreaks linkIssueReferences onImageClick={onImageClick}>
+        {text}
+      </MarkdownBody>
+      {children}
+    </div>
+  );
+}
+
 export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
@@ -158,7 +194,6 @@ function TaskChatBubbleContent({
   animateEntry = true,
   queuedAction,
   attachedTurn,
-  beforeTurn,
   hideAgentIdentity = false,
   actions,
   attachments = [],
@@ -271,16 +306,19 @@ function TaskChatBubbleContent({
       data-conversation-message={isHuman ? "human" : "agent"}
       ref={readRef}
       className={cn(
-        "flex w-full flex-col gap-1",
+        "flex w-full min-w-0 flex-col gap-1",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}
     >
-      {beforeTurn ? <div className="w-full pb-1">{beforeTurn}</div> : null}
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
-      {isHuman && !item.isCurrentUser && item.authorName ? (
+      {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
+        <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
+          <ActorProfileIdentity attribution={item.actorProfileAttribution} />
+        </span>
+      ) : isHuman && !item.isCurrentUser && item.authorName ? (
         <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
@@ -293,35 +331,14 @@ function TaskChatBubbleContent({
         />
       ) : null}
       {bodyText.length > 0 ? (
-        <div
-          data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
-          // Stable hook so the TaskChatLab bubble-treatment explorations
-          // (PAP-501) can scope background/border overrides to the agent
-          // bubble body without touching the live thread.
-          data-testid={
-            isHuman ? "task-chat-human-bubble" : "task-chat-agent-bubble"
-          }
-          className={cn(
-            "break-words py-2 text-sm",
-            isOwnMessage
-              ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
-              : "w-full bg-transparent px-1 text-foreground",
-          )}
-        >
-          <MarkdownBody
-            // The own-message bubble sits on the solid --liveness-blue accent, so the
-            // prose body text must follow the bubble's `text-white` rather than
-            // the default light-mode prose color (which reads as black on blue).
-            // `paperclip-markdown-on-accent` flips prose tokens to currentColor
-            // (== inherited white) in both themes; dark mode was already correct
-            // only because `prose-invert` happened to lighten the text.
-            className={isOwnMessage ? "paperclip-markdown-on-accent" : undefined}
-            softBreaks
-            linkIssueReferences
-            onImageClick={openImage}
-          >
-            {bodyText}
-          </MarkdownBody>
+        <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage}>
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
+        </TaskChatMessageBody>
+      ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
+        <div className="w-full px-1 py-1">
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
@@ -332,7 +349,7 @@ function TaskChatBubbleContent({
           <span className="text-xs text-muted-foreground">
             Images · {imageRefs.length}
           </span>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {imageRefs
               .slice(0, imageRefs.length > 4 ? 3 : 4)
               .map((ref, index) => (
@@ -468,11 +485,7 @@ function TaskChatBubbleContent({
       ) : actions ? (
         streamlined ? (
           <div className="flex w-full items-center justify-between gap-2 px-1">
-            {timestamp ? (
-              <span className="text-(length:--text-micro) text-muted-foreground">
-                {timestamp}
-              </span>
-            ) : null}
+            <span className="text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
             {actions}
           </div>
         ) : (

@@ -16,6 +16,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -48,6 +49,7 @@ import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../i
 import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -901,7 +903,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     }))
   )
     return null;
-  await issueService(db).addComment(
+  const comment = await issueService(db).addComment(
     run.nativeIssueId,
     summary,
     { agentId: run.agentId, runId },
@@ -910,6 +912,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     },
     dbOrTx,
   );
+  await persistValidFencedSchemaBlocksOnComment(dbOrTx, run.companyId, comment.id, summary);
   return run;
 }
 
@@ -996,6 +999,19 @@ async function hasLaterAppliedStatusDecision(db: Db, input: {
     gt(statusDecisions.decisionVersion, input.decision.decisionVersion),
   )).limit(1);
   return Boolean(later);
+}
+
+// A later turn of the conversation that started replaced this turn, even after
+// it released the execution run (for example, it failed at setup).
+async function laterConversationTurnStarted(db: Db, run: {
+  id: string; companyId: string; agentId: string; issueId: string;
+}) {
+  // Compare stored timestamps; a JavaScript Date drops their microseconds.
+  const [turn] = await db.select({ id: laterTurns.id }).from(laterTurns)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.agentId, run.agentId)))
+    .where(laterConversationTurn(run.issueId)).limit(1);
+  return Boolean(turn);
 }
 
 /** Recover only the already accepted answer. Neither issue disposition nor
@@ -1186,6 +1202,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
+        await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1209,7 +1226,8 @@ async function recoverCommittedNativeChatResponseInScope(
         && (!issue.executionRunId || issue.executionRunId === run.id)
         && run.contextSnapshot?.issueId === issue.id
         && typeof run.contextSnapshot.conversationSessionGeneration === "number"
-        && run.contextSnapshot.conversationSessionGeneration === issue.conversationSessionGeneration;
+        && run.contextSnapshot.conversationSessionGeneration === issue.conversationSessionGeneration
+        && !(await laterConversationTurnStarted(tx, { ...run, issueId: issue.id }));
       // A deferred ordinary-task review still needs its recorded final reply.
       // Publishing that reply must not resolve the interaction or the task.
       // A task woken by an external chat message (for example a GitHub review
@@ -1291,6 +1309,9 @@ async function recoverCommittedNativeChatResponseInScope(
             existingComment?.body.trim() !== preferredText?.trim(),
         });
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
+          if (existingComment?.body) {
+            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
+          }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
@@ -1319,6 +1340,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
           { authorizationReason: replyAuthorization, completionReply: true }, tx);
+        await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1368,6 +1390,7 @@ async function recoverCommittedNativeChatResponseInScope(
         { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, completionReply: true },
         tx,
       );
+      await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
       const presentationDecision = {
         ...resolved.decision,
         commentId: comment.id,
@@ -1892,6 +1915,31 @@ export async function finalizeNativeRun(input: {
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     }
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
+      if (authoritativeIssue.resultSchemaRef) {
+        const priorRunComments = await input.db
+          .select({
+            id: issueComments.id,
+            body: issueComments.body,
+            schemaBlocks: issueComments.schemaBlocks,
+          })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, run.companyId),
+            eq(issueComments.issueId, authoritativeIssue.id),
+            eq(issueComments.createdByRunId, run.id),
+            isNull(issueComments.deletedAt),
+          ));
+        const schemaCache = new Map<string, Record<string, unknown> | null>();
+        for (const rc of priorRunComments) {
+          await persistValidFencedSchemaBlocksOnComment(
+            input.db,
+            run.companyId,
+            rc.id,
+            rc.body,
+            { existingSchemaBlocks: rc.schemaBlocks, schemaCache },
+          );
+        }
+      }
       const continuation = record(run.contextSnapshot?.executionContinuation);
       const objective = typeof continuation.objective === "string" ? continuation.objective
         : [authoritativeIssue.title, authoritativeIssue.description].filter(Boolean).join("\n");
@@ -2167,6 +2215,7 @@ export async function finalizeNativeRun(input: {
         void reportRunFailure(input.db, projection.after);
       } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
         && isNewTerminalRunFailure(projection.before, projection.after)) {
+        void emitAgentTaskRun(input.db, projection.after);
         void reportRunFailure(input.db, projection.after);
       }
       if (input.projectRunStatus)

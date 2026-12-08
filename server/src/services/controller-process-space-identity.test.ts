@@ -22,13 +22,21 @@ beforeEach(() => {
 afterEach(() => { Object.defineProperty(process, "platform", descriptor); vi.restoreAllMocks(); });
 
 describe("controller process-space identity", () => {
-  it("keeps Linux boot and PID-namespace isolation without launching a command", async () => {
+  it("keeps Linux boot and PID-namespace isolation, launching only the once-per-module kernel-boot probe", async () => {
     platform("linux");
     const original = await (await fresh()).currentControllerProcess();
     expect(original.hostHash).toMatch(/^[0-9a-f]{32}$/);
     expect(state.read).toHaveBeenCalledWith("/proc/sys/kernel/random/boot_id", "utf8");
     expect(state.link).toHaveBeenCalledWith("/proc/self/ns/pid");
-    expect(state.sysctl).not.toHaveBeenCalled();
+    // The process-space hash reads files only. The local kernel-boot proof
+    // (restart recovery) asks systemd-detect-virt once when the module loads;
+    // this container answer stops it before any WSL registry read.
+    expect(state.sysctl).toHaveBeenCalledExactlyOnceWith("/usr/bin/systemd-detect-virt", ["--container"], expect.any(Object));
+    expect(original.localKernelBoot).toBeUndefined();
+    state.sysctl.mockClear();
+    await (await fresh()).currentControllerProcess();
+    expect(state.sysctl).toHaveBeenCalledTimes(1);
+    expect(state.sysctl).not.toHaveBeenCalledWith("/usr/sbin/sysctl", expect.anything(), expect.anything());
     state.link.mockReturnValue("pid:[43]");
     expect((await (await fresh()).currentControllerProcess()).hostHash).not.toBe(original.hostHash);
     state.link.mockReturnValue("pid:[42]"); state.read.mockReturnValue(secondBoot);
@@ -40,14 +48,17 @@ describe("controller process-space identity", () => {
     const owner = await fresh();
     const first = await owner.currentControllerProcess();
     expect(first.hostHash).toMatch(/^[0-9a-f]{32}$/);
-    expect(state.sysctl).toHaveBeenCalledExactlyOnceWith("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"],
+    // The kernel boot is read once; the kernel-boot proof adds one platform identity read.
+    expect(state.sysctl).toHaveBeenCalledTimes(2);
+    expect(state.sysctl).toHaveBeenNthCalledWith(1, "/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"],
       { encoding: "utf8", timeout: 1_500, maxBuffer: 4_096, windowsHide: true });
+    expect(state.sysctl).toHaveBeenNthCalledWith(2, "/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], expect.any(Object));
     expect(state.read).not.toHaveBeenCalled(); expect(state.link).not.toHaveBeenCalled();
     state.sysctl.mockReturnValue(secondBoot);
     expect((await owner.currentControllerProcess()).hostHash).toBe(first.hostHash);
-    expect(state.sysctl).toHaveBeenCalledTimes(1);
-    expect((await (await fresh()).currentControllerProcess()).hostHash).not.toBe(first.hostHash);
     expect(state.sysctl).toHaveBeenCalledTimes(2);
+    expect((await (await fresh()).currentControllerProcess()).hostHash).not.toBe(first.hostHash);
+    expect(state.sysctl).toHaveBeenCalledTimes(4);
     expect(JSON.stringify(first)).not.toContain(firstBoot);
     // Old weak/foreign receipts retain their original deadline: no local probe.
     expect(owner.sameProcessSpace("old-rounded-clock-hash")).toBe(false);
@@ -62,5 +73,24 @@ describe("controller process-space identity", () => {
     expect((await owner.currentControllerProcess()).hostHash).toBe("unknown");
     expect(owner.sameProcessSpace("unknown")).toBe(false);
     if (mode === "unsupported") expect(state.sysctl).not.toHaveBeenCalled();
+    expect(state.sysctl).not.toHaveBeenCalledWith("/usr/sbin/ioreg", expect.anything(), expect.anything());
+    expect((await owner.currentControllerProcess()).localKernelBoot).toBeUndefined();
+  });
+
+  it("records Darwin kernel-boot evidence that proves a reboot of the same Mac", async () => {
+    platform("darwin");
+    const platformUuid = "B2A094BD-DF43-50DA-8D1E-4C2F6A7B9E10";
+    const answer = (bootSession: string) => state.sysctl.mockImplementation((file: string) => file === "/usr/sbin/ioreg"
+      ? `  "IOPlatformUUID" = "${platformUuid}"\n` : bootSession.toUpperCase() + "\n");
+    answer(firstBoot);
+    const before = await (await fresh()).currentControllerProcess();
+    expect(before.localKernelBoot).toMatchObject({ kernelBootId: firstBoot, processSpace: before.hostHash });
+    expect(JSON.stringify(before)).not.toContain(platformUuid.toLowerCase());
+    answer(secondBoot);
+    const after = await (await fresh()).currentControllerProcess();
+    expect(after.localKernelBoot).toMatchObject({ kernelBootId: secondBoot, processSpace: after.hostHash,
+      machineHash: before.localKernelBoot?.machineHash });
+    const { localKernelRestarted } = await import("./local-process-space.js");
+    expect(localKernelRestarted(before.localKernelBoot, before.hostHash, after.localKernelBoot, after.hostHash)).toBe(true);
   });
 });

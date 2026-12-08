@@ -56,8 +56,16 @@ const sourceTables: Record<Kind, SQL> = {
 // Each source is one table read. `id` is the source row's uuid primary key and
 // `source_id` is its text form. `where` holds the source's own eligibility.
 // `issueIn` replaces `issueId in (...)` where that form cannot use an index.
-type Source = { from: SQL; id: SQL; companyId: SQL; activityAt: SQL; issueId: SQL; where: SQL;
+// `issueScopedWhere` replaces `where` when the page is scoped to issues.
+type Source = { from: SQL; id: SQL; companyId: SQL; activityAt: SQL; issueId: SQL; where: SQL; issueScopedWhere?: SQL;
   issueIn?: (issueIds: SQL, companyId: string | null | undefined) => SQL };
+// The retry exhaustion receipt of run `r`. Keep the receipt filters as SQL
+// literals. They must imply the predicate of the partial index
+// heartbeat_run_events_retry_exhausted_idx; a bound parameter stops a generic
+// prepared plan from using that index.
+const exhaustedRun = (fence: SQL) => sql`r.status in ('failed', 'timed_out') and exists (
+      select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
+        and e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)}${fence})`;
 const sources: Record<Kind, Source> = {
   decision: { from: sql`decisions d`, id: sql`d.id`, companyId: sql`d.company_id`, activityAt: sql`d.updated_at`,
     issueId: sql`d.origin_issue_id::text`, where: sql`d.status = 'open'` },
@@ -70,9 +78,6 @@ const sources: Record<Kind, Source> = {
     issueId: sql`i.id::text`, where: sql`i.status = 'blocked' and i.hidden_at is null and i.harness_kind is null` },
   review: { from: sql`issues i`, id: sql`i.id`, companyId: sql`i.company_id`, activityAt: sql`i.updated_at`,
     issueId: sql`i.id::text`, where: sql`i.status = 'in_review' and i.hidden_at is null and i.harness_kind is null` },
-  // Keep the receipt filters as SQL literals. They must imply the predicate of
-  // the partial index heartbeat_run_events_retry_exhausted_idx; a bound
-  // parameter stops a generic prepared plan from using that index.
   failed_run: { from: sql`heartbeat_runs r`, id: sql`r.id`, companyId: sql`r.company_id`,
     activityAt: sql`coalesce(r.finished_at, r.updated_at, r.created_at)`,
     issueId: sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`,
@@ -87,9 +92,13 @@ const sources: Record<Kind, Source> = {
         select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' is null
           and m.context_snapshot->>'taskId' in (${issueIds}))`;
     },
-    where: sql`r.status in ('failed', 'timed_out') and exists (
-      select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
-        and e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)})` },
+    where: exhaustedRun(sql``),
+    // The scoped issues have a few hundred runs and the company has thousands of
+    // exhausted ones. As a join, the receipt makes the planner read every
+    // exhausted run and only then match the issues. PostgreSQL never turns an
+    // EXISTS that has an OFFSET into a join, so `offset 0` keeps the receipt a
+    // probe per run and the page starts from the runs of the scoped issues.
+    issueScopedWhere: exhaustedRun(sql` offset 0`) },
   budget_alert: { from: sql`budget_incidents b`, id: sql`b.id`, companyId: sql`b.company_id`, activityAt: sql`b.updated_at`,
     issueId: sql`null::text`, where: sql`b.status = 'open' and (b.threshold_type = 'hard' or (b.amount_limit > 0
       and round(b.amount_observed::numeric / b.amount_limit * 10000) / 100 >= ${ATTENTION_BUDGET_WARNING_PERCENT}))` },
@@ -121,7 +130,7 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
   if (sourceId !== undefined && !CANONICAL_UUID.test(sourceId)) return null;
   const branches = selected.map(kind => {
     const source = sources[kind];
-    const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
+    const conditions: SQL[] = [issueIds.length ? source.issueScopedWhere ?? source.where : source.where, sql`company.status = 'active'`];
     if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
     if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
     if (issueIds.length) {

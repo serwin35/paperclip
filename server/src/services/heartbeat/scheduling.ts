@@ -62,12 +62,7 @@ import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
-import {
-  BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
-  type createHeartbeatRetries,
-  type HeartbeatRetryDependencies,
-} from "./retries.js";
-import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
+import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -775,7 +770,11 @@ export function createHeartbeatScheduling(
     }
 
     try {
-      if (monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
+      // A quota monitor is armed after the source run's bounded retries are
+      // spent, so its retry is usually exhausted too; it then wakes the target
+      // like any other monitor instead of being consumed with nothing queued.
+      let wakeTarget = monitor?.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+      if (!wakeTarget) {
         // Normalized monitor projections redact externalRef. Read the claimed
         // persisted policy only on this server-owned quota recovery path.
         const sourceRunId = readNonEmptyString(
@@ -813,21 +812,11 @@ export function createHeartbeatScheduling(
           const targetAgent = await getAgent(targetAgentId);
           if (!targetAgent)
             throw conflict("The quota recovery agent is unavailable.");
-          // Retries made while the quota was still exhausted can spend the
-          // transient budget before this monitor takes over. The elapsed quota
-          // wait earns one more attempt; without it the retry is a silent
-          // no-op and recovery re-arms the monitor forever.
-          const spentFailureRetries = executionFailureRetryCount(sourceRun);
-          const quotaWaitAttempt =
-            spentFailureRetries >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
-              ? { maxAttempts: spentFailureRetries + 1, delayMs: 0 }
-              : {};
           const scheduled = await scheduleBoundedRetryForRun(
             sourceRun,
             targetAgent,
             {
               now: input.now,
-              ...quotaWaitAttempt,
               ...(isProviderQuotaReviewMonitor
                 ? {
                     retryReason:
@@ -840,8 +829,10 @@ export function createHeartbeatScheduling(
           );
           if (scheduled.outcome === "not_scheduled")
             throw conflict(scheduled.reason);
+          if (scheduled.outcome === "retry_exhausted") wakeTarget = true;
         }
-      } else {
+      }
+      if (wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {

@@ -527,7 +527,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(issueRecoveryActions)).toMatchObject([{ ownerType: "board", evidence: { runId: sourceRunId } }]);
   });
 
-  it("retries the owner once the quota wait elapses after the transient budget was spent on the limit", async () => {
+  it("wakes the owner once the quota wait elapses after the transient budget was spent on the limit", async () => {
     const sourceRunId = randomUUID();
     const { companyId, issueId, agentId } = await seedFixture({
       monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME, externalRef: sourceRunId },
@@ -539,14 +539,36 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       scheduledRetryAttempt: 2, scheduledRetryReason: "transient_failure",
       resultJson: { conversationContinuation: "continue_conversation_v1", errorFamily: "provider_quota" },
     });
-    const heartbeat = heartbeatService(db);
-    const tickAt = new Date("2026-04-11T12:31:00.000Z");
 
-    expect(await heartbeat.tickTimers(tickAt)).toMatchObject({ enqueued: 1 });
-    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId));
-    expect(retry).toMatchObject({ agentId, status: "scheduled_retry", scheduledRetryAttempt: 3 });
-    expect(retry.scheduledRetryAt).toEqual(tickAt);
+    await heartbeatService(db).tickTimers(new Date("2026-04-11T12:31:00.000Z"));
+    const wakeups = await db.select().from(agentWakeupRequests);
+    expect(wakeups).toHaveLength(1);
+    expect(wakeups[0]).toMatchObject({ agentId, reason: "issue_monitor_due" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId))).toHaveLength(0);
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  it("wakes the assignee when a quota monitor's conversation retry budget is exhausted", async () => {
+    const sourceRunId = randomUUID();
+    const { companyId, issueId, agentId } = await seedFixture({
+      monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME, externalRef: sourceRunId },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId, companyId, agentId, status: "failed", errorCode: "provider_quota",
+      finishedAt: new Date("2026-04-11T12:00:00.000Z"), contextSnapshot: { issueId },
+      scheduledRetryAttempt: 2,
+      resultJson: {
+        conversationContinuation: "continue_conversation_v1",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      },
+    });
+    await heartbeatService(db).tickTimers(new Date("2026-04-11T12:31:00.000Z"));
+    const wakeups = await db.select().from(agentWakeupRequests);
+    expect(wakeups).toHaveLength(1);
+    expect(wakeups[0]).toMatchObject({ agentId, reason: "issue_monitor_due" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId))).toHaveLength(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue.monitorNextCheckAt).toBeNull();
   });
 
   it("wakes a cross-agent review participant for provider quota monitors", async () => {

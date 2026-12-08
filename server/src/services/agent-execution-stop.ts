@@ -24,6 +24,7 @@ const stopEvidenceColumns = {
   processPid: heartbeatRuns.processPid,
   processGroupId: heartbeatRuns.processGroupId,
   processStartedAt: heartbeatRuns.processStartedAt,
+  finishedAt: heartbeatRuns.finishedAt,
   controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
 };
 

@@ -66,6 +66,11 @@ export function readChatControlRecoveryAdmission(
   return value.phase;
 }
 const MAX_ANCESTRY = 64;
+// An automatic retry re-queues the same work one hop further from its source.
+// Provider-limit waits add a hop per attempt with no attempt cap, so a long wait
+// built chains past MAX_ANCESTRY and their runs stayed queued forever. Retry
+// hops carry no evidence and do not spend MAX_ANCESTRY; this only stops runaways.
+const MAX_RETRY_HOPS = 1024;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -195,7 +200,8 @@ export async function readChatControlRecoveryStop(
   if (!Object.values(scope).every(id)) return { kind: "unresolved" };
   let runId = scope.sourceRunId;
   const seen = new Set<string>();
-  for (let depth = 0; depth < MAX_ANCESTRY; depth++) {
+  let retryHops = 0;
+  while (seen.size - retryHops < MAX_ANCESTRY) {
     if (seen.has(runId)) return { kind: "unresolved" };
     seen.add(runId);
     const [run] = await db
@@ -225,7 +231,7 @@ export async function readChatControlRecoveryStop(
     )
       return { kind: "unresolved" };
     if (run.agentId !== scope.agentId)
-      return { kind: depth > 0 ? "clear" : "unresolved" };
+      return { kind: seen.size > 1 ? "clear" : "unresolved" };
     const [wake] = run.wakeupRequestId
       ? await db
           .select()
@@ -298,6 +304,7 @@ export async function readChatControlRecoveryStop(
           ));
       if (!automatic) return { kind: "clear" };
       if (id(run.retryOfRunId)) {
+        if (++retryHops > MAX_RETRY_HOPS) return { kind: "unresolved" };
         runId = run.retryOfRunId;
         continue;
       }

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import type { NativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentProcessProbe, proveOwnerGone, type LocalOwnerStamp, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
+import { listProcessTable as listProcesses, type ProcessTableRow as ProcessRow } from "../process-table.js";
 
 /**
  * Same-host proof that a recorded workspace-copyback owner and every child it
@@ -68,8 +69,6 @@ export type LocalWorkspaceOwnerStop =
   | { status: "pending"; reason: "controller_live" | "group_members_live" }
   | { status: "unsupported"; reason: string };
 
-type ProcessRow = { pid: number; ppid: number; pgid: number; startedAt: number };
-
 let currentGroup: Promise<number | null> | undefined;
 /** This controller's process group, recorded so a successor can find orphans. */
 export function currentProcessGroupId(): Promise<number | null> {
@@ -87,20 +86,6 @@ function run(command: string, args: string[]) {
   return new Promise<string>((resolve, reject) => execFile(command, args,
     { encoding: "utf8", timeout: 5_000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: "C", TZ: process.env.TZ } },
     (error, stdout) => error ? reject(error) : resolve(stdout)));
-}
-
-async function listProcesses(): Promise<ProcessRow[]> {
-  const rows: ProcessRow[] = [];
-  for (const line of (await run("ps", ["-A", "-o", "pid=,ppid=,pgid=,lstart="])).split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-    if (!match) continue;
-    const startedAt = Date.parse(match[4]);
-    // An unparseable start time cannot exclude a process from the group check.
-    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]),
-      startedAt: Number.isFinite(startedAt) ? startedAt : Number.POSITIVE_INFINITY });
-  }
-  if (!rows.some(row => row.pid === process.pid)) throw new Error("process_table_incomplete");
-  return rows;
 }
 
 function groupAbsent(pgid: number): boolean {

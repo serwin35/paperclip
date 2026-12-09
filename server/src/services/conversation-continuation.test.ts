@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRuns, issueComments, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { CONVERSATION_CONTINUATION_POLICY, conversationRecoveryActionPredicate, getConversationOwnershipBlocker, isConversationAdapter, runUsedConversationAdapter } from "./conversation-continuation.js";
+import { createForeignProcesses } from "../__tests__/helpers/foreign-processes.js";
+import {
+  CONVERSATION_CONTINUATION_POLICY, conversationRecoveryActionPredicate, getConversationOwnershipBlocker, isConversationAdapter,
+  listConversationOwnershipBlockers, runUsedConversationAdapter,
+} from "./conversation-continuation.js";
+import { createRunProcessProbes, RUN_GROUP_SURVIVOR_GRACE_MS, type RunProcessProbes } from "./run-process-group-liveness.js";
 import { deliverExecutionStatuses } from "./execution-status-delivery.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
@@ -11,6 +16,7 @@ import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
+const HOUR_MS = 3_600_000;
 if (!support.supported) console.warn(`Skipping execution identity regressions: ${support.reason}`);
 
 describePostgres("execution identity query contracts", () => {
@@ -313,4 +319,82 @@ describePostgres("execution identity query contracts", () => {
     expect(unconfirmedBlocked).toEqual(["process_identity_missing"]);
     expect(await getExecutionBlocker(db, f.companyId, unconfirmedIssueId)).toMatchObject({ recoveryActionId: unconfirmedHold!.id });
   });
+});
+
+(support.supported && process.platform !== "win32" ? describe : describe.skip)("conversation ownership: recorded process ids reused by other processes", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  const { detachedProcess, leaderlessGroup, cleanup } = createForeignProcesses();
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("conversation-ownership-reuse-");
+    db = createDb(database.connectionString);
+  }, 20_000);
+  afterAll(async () => { await db?.$client.end({ timeout: 0 }); await database?.cleanup(); });
+  afterEach(() => cleanup());
+
+  async function fixture() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueIds = [randomUUID(), randomUUID()];
+    await db.insert(companies).values({ id: companyId, name: "Ownership", issuePrefix: `O${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "codex_local" });
+    await db.insert(issues).values(issueIds.map(id => ({ id, companyId, title: "Target" })));
+    return { companyId, agentId, issueIds };
+  }
+  /** A terminal legacy conversation run of the issue, with the process ids it recorded while it ran. */
+  async function finishedRun(f: Awaited<ReturnType<typeof fixture>>, issueId: string,
+    recorded: { processPid: number; processGroupId: number | null; processStartedAt: Date; finishedAt: Date }) {
+    const [row] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "interrupted",
+      runtimeMode: "legacy", contextSnapshot: { issueId }, startedAt: recorded.processStartedAt, ...recorded,
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } }).returning();
+    return row!;
+  }
+  /** Production probes behind a call counter, to show one probe set serves the whole batch. */
+  function countedProbes() {
+    const base = createRunProcessProbes();
+    return { ...base, processTable: vi.fn(() => base.processTable()) } satisfies RunProcessProbes;
+  }
+
+  it("releases tasks whose run group id only later processes hold, reading one probe set per batch", async () => {
+    const f = await fixture();
+    const other = await leaderlessGroup();
+    const finishedAt = new Date(other.survivorStartedAt - RUN_GROUP_SURVIVOR_GRACE_MS - 60_000);
+    for (const issueId of f.issueIds) {
+      await finishedRun(f, issueId, { processPid: other.groupId, processGroupId: other.groupId,
+        processStartedAt: new Date(finishedAt.getTime() - HOUR_MS), finishedAt });
+    }
+    expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueIds[0]!)).toBeNull();
+    const probes = countedProbes();
+    expect(await listConversationOwnershipBlockers(db, f.companyId, f.issueIds, probes)).toEqual(new Map());
+    // Both tasks were judged through the injected set, whose table is read once (see run-process-group-liveness.test.ts).
+    expect(probes.processTable).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases a task whose run PID and group another process now leads", async () => {
+    const f = await fixture();
+    const other = await detachedProcess();
+    const finishedAt = new Date(other.startedAt - 30 * 24 * HOUR_MS);
+    await finishedRun(f, f.issueIds[0]!, { processPid: other.pid, processGroupId: other.pid,
+      processStartedAt: new Date(finishedAt.getTime() - HOUR_MS), finishedAt });
+    expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueIds[0]!)).toBeNull();
+  });
+
+  it("keeps blocking on a group member started before the run finished", async () => {
+    const f = await fixture();
+    const survivor = await leaderlessGroup();
+    const held = await finishedRun(f, f.issueIds[0]!, { processPid: survivor.groupId, processGroupId: survivor.groupId,
+      processStartedAt: new Date(survivor.survivorStartedAt - 60_000), finishedAt: new Date(survivor.survivorStartedAt + 1_000) });
+    expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueIds[0]!))
+      .toMatchObject({ runId: held.id, cause: "execution_owner_active" });
+  });
+
+  it.each([["its group", true], ["no recorded group", false]] as const)(
+    "keeps blocking on the run's own live process with %s whose start was recorded at spawn time", async (_name, withGroup) => {
+      const f = await fixture();
+      const own = await detachedProcess();
+      // The runner records `new Date()` after spawn() returns; `lstart` has whole seconds.
+      const recordedAt = own.startedAt + 700;
+      const held = await finishedRun(f, f.issueIds[0]!, { processPid: own.pid, processGroupId: withGroup ? own.pid : null,
+        processStartedAt: new Date(recordedAt), finishedAt: new Date(recordedAt + 1_000) });
+      expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueIds[0]!))
+        .toMatchObject({ runId: held.id, cause: "execution_owner_active" });
+    });
 });

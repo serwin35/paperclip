@@ -9,6 +9,8 @@ export async function readNativeStopExecutionEvidence(db: Db, companyId: string,
     status: heartbeatRuns.status,
     processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt,
+    finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<typeof heartbeatRuns.$inferSelect.resultJson>`case
       when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
         select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)

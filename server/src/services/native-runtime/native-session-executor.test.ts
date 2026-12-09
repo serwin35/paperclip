@@ -11353,6 +11353,7 @@ describe("native session cancellation", () => {
     expect(state.persistActivity).not.toHaveBeenCalled();
     const stopped = { id: execution.binding.runId, companyId: execution.binding.companyId,
       nativeIssueId: execution.binding.issueId, status: "cancelled", processPid: null, processGroupId: null,
+      processStartedAt: null, finishedAt: null,
       resultJson: { ...persistence.getResultJson(), cancelledByActorType: "user", cancelledByUserId: "operator" } };
     const lease = { provider: "daytona", providerLeaseId: "unconfirmed-provider-resource", status: "active",
       releasedAt: null, cleanupStatus: null, metadata: {} };

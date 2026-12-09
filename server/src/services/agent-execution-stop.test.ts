@@ -1,11 +1,9 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { createForeignProcesses } from "../__tests__/helpers/foreign-processes.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
-import { readProcessStartedAt } from "./hot-restart.js";
 import { RUN_GROUP_SURVIVOR_GRACE_MS } from "./run-process-group-liveness.js";
 
 const HOUR_MS = 3_600_000;
@@ -15,7 +13,7 @@ describe.skipIf(process.platform === "win32")("agent execution stop: recorded pr
   let db: ReturnType<typeof createDb>;
   let companyId: string;
   let agentId: string;
-  const spawned: number[] = [];
+  const { detachedProcess, leaderlessGroup, cleanup } = createForeignProcesses();
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-agent-execution-stop-");
@@ -29,34 +27,7 @@ describe.skipIf(process.platform === "win32")("agent execution stop: recorded pr
     await db.insert(companies).values({ id: companyId, name: "Execution stop", issuePrefix: `ES${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Pausing agent", adapterType: "codex_local", status: "running" });
   });
-  afterEach(() => {
-    for (const pid of spawned.splice(0)) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
-    }
-  });
-
-  const startedAt = async (pid: number) => new Date((await readProcessStartedAt(pid))!).getTime();
-
-  /** A detached process: it leads its own group, as a local run's process does. */
-  async function detachedProcess() {
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { stdio: "ignore", detached: true });
-    await once(child, "spawn");
-    spawned.push(child.pid!);
-    return { pid: child.pid!, startedAt: await startedAt(child.pid!) };
-  }
-
-  /** A group that outlived its leader: `sh` leaves `sleep` in its group and exits. */
-  async function leaderlessGroup() {
-    const leader = spawn("/bin/sh", ["-c", "sleep 300 >/dev/null 2>&1 & echo $!"],
-      { stdio: ["ignore", "pipe", "ignore"], detached: true });
-    let stdout = "";
-    leader.stdout!.on("data", chunk => { stdout += String(chunk); });
-    await once(leader, "close");
-    const survivorPid = Number(stdout.trim());
-    expect(survivorPid).toBeGreaterThan(0);
-    spawned.push(survivorPid);
-    return { groupId: leader.pid!, survivorPid, survivorStartedAt: await startedAt(survivorPid) };
-  }
+  afterEach(() => cleanup());
 
   /** A finished run of the agent, with the process ids it recorded while it ran. */
   async function finishedRun(recorded: { processPid: number; processGroupId: number; processStartedAt: Date; finishedAt: Date }) {
@@ -111,6 +82,15 @@ describe.skipIf(process.platform === "win32")("agent execution stop: recorded pr
     const own = await detachedProcess();
     await finishedRun({ processPid: own.pid, processGroupId: own.pid,
       processStartedAt: new Date(own.startedAt), finishedAt: new Date(own.startedAt + 1_000) });
+    await expect(agentExecutionStopBlocker(db, [agentId])).resolves.toBe("run_process_alive");
+  });
+
+  it("keeps blocking on the run's own live process whose start was recorded at spawn time", async () => {
+    const own = await detachedProcess();
+    // The runner records `new Date()` after spawn() returns; `lstart` has whole seconds.
+    const recordedAt = own.startedAt + 700;
+    await finishedRun({ processPid: own.pid, processGroupId: own.pid,
+      processStartedAt: new Date(recordedAt), finishedAt: new Date(recordedAt + 1_000) });
     await expect(agentExecutionStopBlocker(db, [agentId])).resolves.toBe("run_process_alive");
   });
 

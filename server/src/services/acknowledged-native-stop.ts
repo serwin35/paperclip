@@ -8,6 +8,7 @@ import { validatePrpEvent } from "../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isConfirmedCursorCloudTerminalObservation } from "./native-runtime/cursor-cloud-runtime.js";
 import { isAgentLifecycleStopRecord } from "./governance-pause-stop.js";
+import { createRunProcessProbes, recordedRunProcessesAlive, type RunProcessProbes } from "./run-process-group-liveness.js";
 
 export function hasAcknowledgedNativeRunStopRequest(run: {
   id: string; companyId: string; status: string; nativeIssueId: string | null;
@@ -113,7 +114,8 @@ export async function acknowledgedNativeApiStopExecutionHasStopped(db: Db, run: 
 
 /** A Stop acknowledgement alone does not prove provider cleanup completed. */
 export async function acknowledgedNativeStopExecutionHasStopped(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "nativeIssueId" | "status" | "resultJson" | "processPid" | "processGroupId">) {
+  "id" | "companyId" | "nativeIssueId" | "status" | "resultJson" | "processPid" | "processGroupId" |
+  "processStartedAt" | "finishedAt">, probes: RunProcessProbes = createRunProcessProbes()) {
   if (!isAcknowledgedNativeStop(run)) return false;
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
@@ -124,9 +126,7 @@ export async function acknowledgedNativeStopExecutionHasStopped(db: Db, run: Pic
     return leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease));
   if (leases.some(lease => !lease.releasedAt || lease.cleanupStatus === "failed")) return false;
   if (!run.processPid && !run.processGroupId) return hasNativeLocalProcessStop(db, run.companyId, run.id);
-  const absent = (pid: number) => {
-    try { process.kill(pid, 0); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
-  };
-  return (!run.processPid || absent(run.processPid)) && (!run.processGroupId || absent(-run.processGroupId));
+  // Reused process and group ids do not keep a stopped run alive.
+  const { processAlive, groupAlive } = await recordedRunProcessesAlive(run, probes);
+  return !processAlive && !groupAlive;
 }

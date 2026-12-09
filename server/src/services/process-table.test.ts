@@ -13,7 +13,9 @@ describe.skipIf(process.platform === "win32")("listProcessTable", () => {
       expect(rows.find(row => row.pid === process.pid)).toMatchObject({ ppid: process.ppid });
       const row = rows.find(candidate => candidate.pid === child.pid);
       expect(row).toMatchObject({ ppid: process.pid, pgid: child.pid });
-      expect(row!.startedAt).toBe(new Date((await readProcessStartedAt(child.pid!))!).getTime());
+      // `lstart` has whole seconds; Linux reads `/proc` to 10 ms. Same second either way.
+      const readerStartedAt = new Date((await readProcessStartedAt(child.pid!))!).getTime();
+      expect(Math.abs(row!.startedAt - readerStartedAt)).toBeLessThan(1_000);
     } finally {
       const exited = once(child, "exit");
       child.kill("SIGKILL");

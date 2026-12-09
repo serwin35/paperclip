@@ -6,8 +6,7 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
-import { listProcessTable, type ProcessTableRow } from "./process-table.js";
-import { recordedGroupBelongsToRun } from "./run-process-group-liveness.js";
+import { createRunProcessProbes, recordedRunProcessesAlive } from "./run-process-group-liveness.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -63,7 +62,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!observed || !coordinator.controllerProcessStartedAt ||
         new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return "native_controller_alive";
   }
-  let processTable: Promise<ProcessTableRow[] | null> | undefined;
+  const probes = createRunProcessProbes();
   for (const run of runs) {
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "run_controller_lease_held";
@@ -72,20 +71,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return "remote_stop_unconfirmed";
       continue;
     }
-    let processAlive = Boolean(run.processPid && !absent(run.processPid));
-    let groupAlive = Boolean(run.processGroupId && !absent(-run.processGroupId));
-    if (processAlive && run.processStartedAt) {
-      const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) {
-        processAlive = false;
-        if (run.processGroupId === run.processPid) groupAlive = false;
-      }
-    }
-    // The recorded group id is live, its recorded process is not: ids are reused.
-    if (groupAlive && !processAlive) {
-      processTable ??= listProcessTable().catch(() => null);
-      groupAlive = recordedGroupBelongsToRun(run, await processTable);
-    }
+    const { processAlive, groupAlive } = await recordedRunProcessesAlive(run, probes);
     if (processAlive || groupAlive) return "run_process_alive";
     if (run.status !== "cancelled" || !run.startedAt || run.processPid || run.processGroupId) continue;
     if (run.runtimeMode !== "native" && run.runtimeMode !== "legacy") continue;

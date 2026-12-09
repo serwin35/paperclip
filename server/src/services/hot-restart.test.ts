@@ -109,7 +109,7 @@ describe("hot-restart path compatibility", () => {
     await expect(
       readProcessStartedAt(456, {
         platform: "darwin",
-        runCommand: async (command, args) => {
+        runCommand: async (command, args, env) => {
           expect([command, ...args]).toEqual([
             "ps",
             "-o",
@@ -117,10 +117,11 @@ describe("hot-restart path compatibility", () => {
             "-p",
             "456",
           ]);
+          expect(env).toEqual({ LC_ALL: "C", TZ: "UTC" });
           return "Fri Aug  1 01:02:03 2026\n";
         },
       }),
-    ).resolves.toBe(new Date("Fri Aug  1 01:02:03 2026").toISOString());
+    ).resolves.toBe("2026-08-01T01:02:03.000Z");
   });
 
   it("reads Windows process start time through PowerShell", async () => {

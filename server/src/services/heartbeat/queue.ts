@@ -202,7 +202,8 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, GlobalRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { countOnHostRunningRuns, createGlobalRunSlotLine, globalMaxConcurrentRuns, runsOnHost } from "./global-run-slots.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -399,6 +400,11 @@ const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
+
+function markRunSlotsFull(slots: { full: boolean; global?: boolean }, error: AgentRunSlotsFull) {
+  slots.full = true;
+  if (error instanceof GlobalRunSlotsFull) slots.global = true;
+}
 // Claim defers a run whose automatic source is unresolved, so a pending chat
 // close can commit first. Past this bound the claim gate fails the run instead
 // of letting it hold its issue's execution forever.
@@ -1043,7 +1049,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { full: boolean },
+    slots?: { full: boolean; global?: boolean },
   ) {
     if (run.status !== "queued") return run;
     // Every start path ends here (dispatch passes, executeRun of a queued run,
@@ -1847,7 +1853,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull) {
-                if (slots) slots.full = true;
+                if (slots) markRunSlotsFull(slots, error);
                 return { kind: "stale" as const, run: null };
               }
               throw error;
@@ -1937,7 +1943,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
-            if (slots) slots.full = true;
+            if (slots) markRunSlotsFull(slots, error);
             return null;
           }
           throw error;
@@ -2507,6 +2513,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   const declinedAgedClaimAt = new Map<string, number>();
+  // Fork: agents whose queued runs wait for an instance-wide slot
+  // (PAPERCLIP_MAX_CONCURRENT_RUNS), in the order they started waiting.
+  const globalRunSlotLine = createGlobalRunSlotLine();
+
+  // Fork: the instance-wide slots this agent may take now. Unlimited without
+  // PAPERCLIP_MAX_CONCURRENT_RUNS and for adapters that run off this host.
+  async function globalRunSlotsFor(agent: typeof agents.$inferSelect) {
+    const limit = globalMaxConcurrentRuns();
+    if (limit === null || !runsOnHost(agent)) return Number.POSITIVE_INFINITY;
+    return globalRunSlotLine.slotsFor(agent.id, limit - await countOnHostRunningRuns(db));
+  }
+
+  // Fork: after any dispatch pass, start the agents owed the instance-wide
+  // slots that are free now. Finished runs dispatch only their own agent, so
+  // this is what moves the line along.
+  async function handOffGlobalRunSlots() {
+    const limit = globalMaxConcurrentRuns();
+    if (limit === null || globalRunSlotLine.size === 0 || isRunAdmissionClosed()) return;
+    const freeSlots = limit - await countOnHostRunningRuns(db);
+    for (const agentId of globalRunSlotLine.next(freeSlots)) {
+      void startNextQueuedRunForAgent(agentId).catch((err) => logger.error({ err, agentId },
+        "dispatch of an agent waiting for an instance-wide run slot failed; it stays in line"));
+    }
+  }
 
   function noteDeclinedAgedClaim(run: QueuedRunCandidate, reason: string) {
     const now = Date.now();
@@ -2620,6 +2650,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
     const deferredCancellations: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
+    // Fork: how this pass ended against the instance-wide cap.
+    const globalSlotOutcome = { waitsForSlot: false, started: 0 };
     const settle = async () => {
       // Dispatch promoted inputs after the pass has ended.
       try {
@@ -2631,6 +2663,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await cancel().catch((err) => logger.warn({ err, agentId },
             "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
         }
+        globalRunSlotLine.settle(agentId, globalSlotOutcome);
+        await handOffGlobalRunSlots().catch((err) => logger.warn({ err, agentId },
+          "free instance-wide run slots could not be handed to waiting agents; the next dispatch pass retries"));
       }
     };
     try {
@@ -2664,13 +2699,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         policy.maxConcurrentRuns,
       );
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, maxConcurrentRuns - runningCount);
-      if (availableSlots <= 0) return [];
+      const agentSlots = Math.max(0, maxConcurrentRuns - runningCount);
+      if (agentSlots <= 0) return [];
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
+      // Fork: the instance-wide cap. The claim transaction enforces it; this
+      // only skips claims that cannot succeed and keeps the agent's place in line.
+      const globalSlots = await globalRunSlotsFor(agent);
+      if (globalSlots <= 0) {
+        globalSlotOutcome.waitsForSlot = true;
+        return [];
+      }
+      const availableSlots = Math.min(agentSlots, globalSlots);
 
       const dependencyReadiness = await listQueuedRunDependencyReadiness(agent.companyId, queuedRuns);
       const queuedIssueIds = [...new Set(queuedRuns.flatMap((run) => {
@@ -2687,7 +2730,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      const slots = { full: false };
+      const slots: { full: boolean; global?: boolean } = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
@@ -2743,6 +2786,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed);
       }
+      globalSlotOutcome.started = claimedRuns.length;
+      globalSlotOutcome.waitsForSlot = slots.global === true
+        || (globalSlots < agentSlots && claimedRuns.length >= globalSlots);
       return claimedRuns;
     }
 

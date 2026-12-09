@@ -222,7 +222,7 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
 
     expect(await countAll("running")).toBe(2);
     expect(await countAll("queued")).toBe(1);
-    const started = [];
+    const started: TestAgent[] = [];
     for (const agent of testAgents) if ((await runIds(agent, "running")).length > 0) started.push(agent);
     const waiting = testAgents.find((agent) => !started.includes(agent))!;
 

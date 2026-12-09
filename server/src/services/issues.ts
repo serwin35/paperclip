@@ -69,7 +69,7 @@ import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
-import { executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, type ExecutionProjectionPhase } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
 import {
@@ -1906,7 +1906,8 @@ export function parseStatusFilter(
 export type IssueListPhase =
   | "candidates" | "query" | "labels" | "active_runs" | "user_stats" | "read_stats" | "last_activity"
   | "archives" | "active_archives" | "blocked_by" | "live_descendants" | "attention"
-  | "blocker_attention" | "review_attention" | "blocked_inbox_attention";
+  | "blocker_attention" | "review_attention" | "blocked_inbox_attention"
+  | `active_runs_${ExecutionProjectionPhase}`;
 
 export interface IssueListOptions {
   /** Wraps each internal read so callers can report per-phase timing. */
@@ -3600,6 +3601,7 @@ type IssueBlockerAttentionAgentRow = {
 async function activeRunMapForIssues(
   dbOrTx: any,
   issueRows: Array<Pick<IssueRow, "companyId" | "executionRunId">>,
+  timePhase?: <T>(phase: IssueListPhase, read: () => Promise<T>) => Promise<T>,
 ): Promise<Map<string, IssueActiveRunRow>> {
   const map = new Map<string, IssueActiveRunRow>();
   const runIds = issueRows
@@ -3636,7 +3638,9 @@ async function activeRunMapForIssues(
   }
   for (const companyId of new Set(issueRows.map(row => row.companyId))) {
     const scopedIds = issueRows.filter(row => row.companyId === companyId).flatMap(row => row.executionRunId && map.has(row.executionRunId) ? [row.executionRunId] : []);
-    const projections = await executionProjectionsForRuns(dbOrTx, companyId, scopedIds);
+    const projections = await executionProjectionsForRuns(dbOrTx, companyId, scopedIds, new Date(), {
+      ...(timePhase ? { timePhase: (phase, work) => timePhase(`active_runs_${phase}`, work) } : {}),
+    });
     for (const [runId, execution] of projections) {
       const row = map.get(runId);
       if (row) row.execution = execution;
@@ -8604,7 +8608,7 @@ export function issueService(db: Db) {
         timePhase("labels", () => withIssueLabels(db, rows)),
         filters?.listProjection === "index"
           ? Promise.resolve(new Map<string, IssueActiveRunRow>())
-          : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
+          : timePhase("active_runs", () => activeRunMapForIssues(db, rows, timePhase)),
         contextUserId
           ? timePhase("user_stats", () =>
               userCommentStatsForIssues(db, companyId, contextUserId, issueIds, {

@@ -817,17 +817,34 @@ export function freshContinuationCheckDue(now: Date) {
 }
 
 /**
+ * Held records (each joined to its task), as ids. Lookups that add the
+ * interruption eligibility run it on these ids in a second statement: in one,
+ * the planner misestimates the eligibility and scans every run once per held
+ * record, which after a mass restart takes minutes under load.
+ */
+async function heldExecutionIds(db: Db, options: { includeActive?: boolean } = {}): Promise<string[]> {
+  const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
+    .where(heldExecutionWhere(options));
+  return held.map(record => record.id);
+}
+
+/** One uuid[] parameter: an id list has no parameter-count ceiling. */
+const heldRecordIn = (ids: string[]) => sql`${issueRecoveryActions.id} = any(${sql.param(ids)}::uuid[])`;
+
+/**
  * Holds that today keep a task waiting with no automatic continuation, including
  * every shape older releases saved: settled-but-blocked no-replay holds, and
  * saved-work recoveries that finished or gave up. Exact recovery still under
  * way is excluded (it is checked again by its owner and here afterwards).
  */
-export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+export async function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+  const held = await heldExecutionIds(db);
+  if (!held.length) return [];
   return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
-    .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
-      eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
+    .from(issueRecoveryActions)
+    .where(and(heldRecordIn(held), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
     // Newest interruption first: the most recent work is the work someone is waiting for.
     .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
       and source.id = ${sourceRunKey(heldRunIdSql())})`),
@@ -839,19 +856,12 @@ export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit
 export const BACKLOG_CONTINUATIONS_PER_MINUTE = 10;
 const BACKLOG_CONTINUATIONS_PER_PASS = 5;
 
-/**
- * Held records the backlog pass leaves for a person (older, or not an interruption).
- * Two statements: in one, the planner misestimates the negated eligibility and
- * scans every run once per held record (minutes under load).
- */
+/** Held records the backlog pass leaves for a person (older, or not an interruption). */
 export async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<number> {
-  const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-    .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(heldExecutionWhere());
+  const held = await heldExecutionIds(db);
   if (!held.length) return 0;
   const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(issueRecoveryActions)
-    .where(and(sql`${issueRecoveryActions.id} = any(${sql.param(held.map(record => record.id))}::uuid[])`,
-      sql`not ${recentInterruptionSourceSql(now)}`));
+    .where(and(heldRecordIn(held), sql`not ${recentInterruptionSourceSql(now)}`));
   return Number(row?.count ?? 0);
 }
 
@@ -870,10 +880,11 @@ export async function nextFreshContinuationCheckAt(db: Db, now = new Date()): Pr
   // a deadline on a record nothing would act on never schedules a scan.
   // That includes active holds that backed off: the disposition pass rechecks
   // them when due, and nothing else would wake it then.
+  const ids = await heldExecutionIds(db, { includeActive: true });
+  if (!ids.length) return null;
   const [held] = await db.select({ at: sql<string | null>`min((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint)` })
-    .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
-      eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere({ includeActive: true }),
+    .from(issueRecoveryActions)
+    .where(and(heldRecordIn(ids),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
       // A record the backlog pass leaves alone schedules nothing; active holds
       // stay with the disposition pass, which rechecks them when due.

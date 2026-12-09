@@ -401,10 +401,6 @@ const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
 
-function markRunSlotsFull(slots: { full: boolean; global?: boolean }, error: AgentRunSlotsFull) {
-  slots.full = true;
-  if (error instanceof GlobalRunSlotsFull) slots.global = true;
-}
 // Claim defers a run whose automatic source is unresolved, so a pending chat
 // close can commit first. Past this bound the claim gate fails the run instead
 // of letting it hold its issue's execution forever.
@@ -1853,7 +1849,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull) {
-                if (slots) markRunSlotsFull(slots, error);
+                noteRunSlotsFull(run.agentId, error, slots);
                 return { kind: "stale" as const, run: null };
               }
               throw error;
@@ -1943,7 +1939,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
-            if (slots) markRunSlotsFull(slots, error);
+            noteRunSlotsFull(run.agentId, error, slots);
             return null;
           }
           throw error;
@@ -2523,6 +2519,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const limit = globalMaxConcurrentRuns();
     if (limit === null || !runsOnHost(agent)) return Number.POSITIVE_INFINITY;
     return globalRunSlotLine.slotsFor(agent.id, limit - await countOnHostRunningRuns(db));
+  }
+
+  function noteRunSlotsFull(agentId: string, error: AgentRunSlotsFull, slots?: { full: boolean; global?: boolean }) {
+    if (slots) {
+      slots.full = true;
+      if (error instanceof GlobalRunSlotsFull) slots.global = true;
+    } else if (error instanceof GlobalRunSlotsFull) {
+      // Fork: a claim outside a dispatch pass (executeRun of a queued run) has
+      // no pass to record the wait, so the agent joins the line here.
+      globalRunSlotLine.settle(agentId, { waitsForSlot: true, started: 0 });
+    }
   }
 
   // Fork: after any dispatch pass, start the agents owed the instance-wide

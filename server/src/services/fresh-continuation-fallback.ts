@@ -841,10 +841,8 @@ const BACKLOG_CONTINUATIONS_PER_PASS = 5;
 
 /**
  * Held records the backlog pass leaves for a person (older, or not an interruption).
- * Two statements on purpose: the planner cannot estimate the negated eligibility
- * predicate, so in one statement it joins every held record to a full scan of
- * the runs table (minutes under load). The held ids first, then the predicate
- * on those ids only, keeps both statements on primary-key lookups.
+ * Two statements: in one, the planner misestimates the negated eligibility and
+ * scans every run once per held record (minutes under load).
  */
 export async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<number> {
   const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
@@ -852,7 +850,8 @@ export async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<n
     .where(heldExecutionWhere());
   if (!held.length) return 0;
   const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(issueRecoveryActions)
-    .where(and(inArray(issueRecoveryActions.id, held.map(record => record.id)), sql`not ${recentInterruptionSourceSql(now)}`));
+    .where(and(sql`${issueRecoveryActions.id} = any(${sql.param(held.map(record => record.id))}::uuid[])`,
+      sql`not ${recentInterruptionSourceSql(now)}`));
   return Number(row?.count ?? 0);
 }
 

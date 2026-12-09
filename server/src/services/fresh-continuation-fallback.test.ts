@@ -348,6 +348,9 @@ suite("fresh-continuation fallback", () => {
     const recent = await heldBacklog("native_restart_recovery_blocked", 1 * HOUR);
     await heldBacklog("native_restart_recovery_blocked", 3 * 24 * HOUR);
     await heldBacklog("adapter_failed", 2 * HOUR);
+    // Not held any more (its task is done): neither listed nor counted, though it is old.
+    const finished = await heldBacklog("native_restart_recovery_blocked", 4 * 24 * HOUR);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, finished.issueId));
     expect(await countHeldExecutionsLeftAlone(db, new Date())).toBe(2);
     expect(await heldExecutionsAwaitingFreshContinuation(db, new Date(), 10)).toEqual([expect.objectContaining({ id: recent.actionId })]);
   }, 60_000);

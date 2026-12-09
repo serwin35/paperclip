@@ -791,7 +791,10 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     },
   },
   runKind("native_pending_workspace_export", "Pending workspace export (sync reference)", "workspace_preservation",
-    sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'`,
+    // Every sync reference carries a workspace id (readNativeWorkspaceSyncReference), and the
+    // workspace index keeps it: without this guard each pass reads every run's profile from TOAST.
+    and(sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'workspaceId' is not null`,
+      sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'`),
     row => runOwner(row.id), [1, 2, 7]),
   {
     id: "runtime_skill_cache_lock", title: "Runtime skill cache publication lock", obligation: "ownership",

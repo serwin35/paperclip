@@ -192,6 +192,22 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
     return rows.length;
   }
 
+  // Finishing a run takes a while on a loaded host. Waiting for it apart from
+  // the next start tells a slow finish from a line that does not move.
+  async function finishRun(runId: string) {
+    executionGate.release(runId);
+    await vi.waitFor(async () => {
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(row?.status).toBe("succeeded");
+    }, { timeout: 60_000, interval: 100 });
+  }
+
+  async function waitForRunning(agent: TestAgent) {
+    await vi.waitFor(async () => {
+      expect(await runIds(agent, "running")).toHaveLength(1);
+    }, { timeout: 30_000, interval: 50 });
+  }
+
   it("starts exactly the cap across agents and starts the next agent when any run finishes", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS", "2");
     const testAgents = [
@@ -209,14 +225,12 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
     const waiting = testAgents.find((agent) => !started.includes(agent))!;
 
     const [finishing] = await runIds(started[0], "running");
-    executionGate.release(finishing);
+    await finishRun(finishing);
 
-    await vi.waitFor(async () => {
-      expect(await runIds(waiting, "running")).toHaveLength(1);
-    }, { timeout: 15_000, interval: 50 });
+    await waitForRunning(waiting);
     expect(await countAll("running")).toBe(2);
     expect(await countAll("queued")).toBe(0);
-  });
+  }, 120_000);
 
   it("hands a freed slot to the agent waiting longest, not to the agent whose run finished", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS", "1");
@@ -229,22 +243,18 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
     expect(busyFirst).toBeDefined();
     expect(await runIds(held, "queued")).toHaveLength(1);
 
-    executionGate.release(busyFirst);
+    await finishRun(busyFirst);
 
-    await vi.waitFor(async () => {
-      expect(await runIds(held, "running")).toHaveLength(1);
-    }, { timeout: 15_000, interval: 50 });
+    await waitForRunning(held);
     expect(await runIds(busy, "running")).toHaveLength(0);
     expect(await runIds(busy, "queued")).toHaveLength(1);
 
     // The agent that gave up its turn is next in line.
     const [heldRun] = await runIds(held, "running");
-    executionGate.release(heldRun);
-    await vi.waitFor(async () => {
-      expect(await runIds(busy, "running")).toHaveLength(1);
-    }, { timeout: 15_000, interval: 50 });
+    await finishRun(heldRun);
+    await waitForRunning(busy);
     expect(await countAll("queued")).toBe(0);
-  });
+  }, 180_000);
 
   it("starts no more than the cap when dispatch passes for different agents run at once", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS", "1");

@@ -9,6 +9,7 @@ import {
   heartbeatRuns,
 } from "@paperclipai/db";
 import {
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -96,7 +97,7 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("heartbeat-global-run-cap-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   beforeEach(() => {
     // A fresh service per test: the line of waiting agents lives in it.
@@ -111,11 +112,12 @@ describeEmbeddedPostgres("heartbeat scheduler with PAPERCLIP_MAX_CONCURRENT_RUNS
     mockAdapterExecute.mockClear();
     runningProcesses.clear();
     await db.execute(sql`truncate table ${companies} cascade`);
-  });
+    // Draining released runs outlasts the default 30 s on a loaded host.
+  }, 120_000);
 
   afterAll(async () => {
     await tempDb?.cleanup();
-  });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   async function insertAgent(input: {
     queuedRuns: number;

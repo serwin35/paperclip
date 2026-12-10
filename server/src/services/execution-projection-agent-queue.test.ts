@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { agentQueuedRunLine, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
+import {
+  AGENT_QUEUE_LINE_STALE_MS,
+  AGENT_QUEUE_LINE_TTL_MS,
+  agentQueuedRunLine,
+  clearAgentQueueLineCache,
+  queuedRunDispatchFacts,
+  worktreeExecutionCutoff,
+} from "./heartbeat/queued-run-line.js";
 import { queuedRunDispatchClass } from "./heartbeat/queued-run-dispatch-order.js";
 import { issueService } from "./issues.js";
 
@@ -241,5 +248,57 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     await other.queue({ priority: "critical", createdMinutesAgo: 50 });
     const projection = (await executionProjectionsForRuns(db, f.companyId, [mine], now)).get(mine);
     expect(projection?.agentQueue).toMatchObject({ position: 1, queuedCount: 1, runningCount: 1 });
+  });
+
+  it("times a task list's run projections by part, so a slow queue line shows in the list's timing", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const runId = await f.queue({ priority: "high", createdMinutesAgo: 5 });
+    const [run] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, run!.issueId!));
+    const phases: string[] = [];
+    const rows = await issueService(db).list(f.companyId, {}, {
+      timePhase: (phase, read) => { phases.push(phase); return read(); },
+    });
+    expect(rows.find(row => row.id === run!.issueId)?.activeRun?.execution?.agentQueue).toMatchObject({ position: 1 });
+    expect(phases).toEqual(expect.arrayContaining(["active_runs", "active_runs_finalizations", "active_runs_queue_lines"]));
+  });
+
+  describe("past the memo's TTL", () => {
+    let clock = Date.now();
+    beforeEach(() => { clock = Date.now(); vi.spyOn(Date, "now").mockImplementation(() => clock); });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it("answers from the last line at once and refreshes it behind the read", async () => {
+      const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+      const low = await f.queue({ priority: "low", createdMinutesAgo: 30 });
+      const queueOf = async (runIds: string[]) => {
+        const projections = await executionProjectionsForRuns(db, f.companyId, runIds, now);
+        return runIds.map(runId => projections.get(runId)?.agentQueue ?? null);
+      };
+      expect(await queueOf([low])).toMatchObject([{ position: 1, queuedCount: 1 }]);
+
+      const critical = await f.queue({ priority: "critical", createdMinutesAgo: 1 });
+      clock += AGENT_QUEUE_LINE_TTL_MS + 1;
+      // The read does not wait for the new line: the run that joined is not in it yet.
+      expect(await queueOf([low, critical])).toEqual([expect.objectContaining({ position: 1, queuedCount: 1 }), null]);
+      await vi.waitFor(async () => {
+        expect(await queueOf([low, critical])).toMatchObject([{ position: 2, queuedCount: 2 }, { position: 1, queuedCount: 2 }]);
+      });
+
+      // A line older than the stale limit is not shown: the read computes a new one.
+      const high = await f.queue({ priority: "high", createdMinutesAgo: 1 });
+      clock += AGENT_QUEUE_LINE_STALE_MS;
+      expect(await queueOf([high])).toMatchObject([{ position: 2, queuedCount: 3 }]);
+    });
+
+    it("computes the line inside a transaction instead of refreshing it after the transaction ends", async () => {
+      const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+      const low = await f.queue({ priority: "low", createdMinutesAgo: 30 });
+      await executionProjectionsForRuns(db, f.companyId, [low], now);
+      const critical = await f.queue({ priority: "critical", createdMinutesAgo: 1 });
+      clock += AGENT_QUEUE_LINE_TTL_MS + 1;
+      const projections = await db.transaction(tx => executionProjectionsForRuns(tx as unknown as typeof db, f.companyId, [low, critical], now));
+      expect(projections.get(critical)?.agentQueue).toMatchObject({ position: 1, queuedCount: 2 });
+    });
   });
 });

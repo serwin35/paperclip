@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, is, isNotNull, sql, type SQL } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
@@ -348,7 +349,15 @@ export async function worktreeExecutionCutoff(db: Db, env: NodeJS.ProcessEnv = p
  * from being re-read on every task and run read.
  */
 export const AGENT_QUEUE_LINE_TTL_MS = 5_000;
-const lineCache = new Map<string, { at: number; line: Promise<string[]> }>();
+/**
+ * Past the TTL a read still gets the last line at once and starts one refresh
+ * behind it: under load a deep queue's line takes seconds, and every task list
+ * read that found the memo expired used to wait for it. A line older than this
+ * is not shown; the read computes a new one.
+ */
+export const AGENT_QUEUE_LINE_STALE_MS = 60_000;
+type LineEntry = { at: number; line: Promise<string[]>; settled: boolean; refreshing: boolean };
+const lineCache = new Map<string, LineEntry>();
 
 function cachedAgentQueuedRunLine(
   db: Db,
@@ -358,15 +367,42 @@ function cachedAgentQueuedRunLine(
 ): Promise<string[]> {
   const key = `${agent.companyId}:${agent.id}`;
   const at = Date.now();
-  const cached = lineCache.get(key);
-  if (cached && at - cached.at < AGENT_QUEUE_LINE_TTL_MS) return cached.line;
   for (const [entryKey, entry] of lineCache) {
-    if (at - entry.at >= AGENT_QUEUE_LINE_TTL_MS) lineCache.delete(entryKey);
+    if (at - entry.at >= AGENT_QUEUE_LINE_STALE_MS) lineCache.delete(entryKey);
   }
+  const cached = lineCache.get(key);
+  // A line still being computed is shared until the stale limit.
+  if (cached && (!cached.settled || at - cached.at < AGENT_QUEUE_LINE_TTL_MS)) return cached.line;
+  // A transaction ends with the request, so it cannot run a refresh after the response.
+  if (cached && !is(db, PgTransaction)) {
+    if (!cached.refreshing) refreshAgentQueuedRunLine(key, cached, db, issuesSvc, agent, now);
+    return cached.line;
+  }
+  const entry: LineEntry = { at, line: agentQueuedRunLine(db, issuesSvc, agent, now), settled: false, refreshing: false };
+  lineCache.set(key, entry);
+  entry.line.then(
+    () => { entry.settled = true; },
+    () => { if (lineCache.get(key) === entry) lineCache.delete(key); },
+  );
+  return entry.line;
+}
+
+function refreshAgentQueuedRunLine(
+  key: string,
+  stale: LineEntry,
+  db: Db,
+  issuesSvc: Parameters<typeof agentQueuedRunLine>[1],
+  agent: Agent,
+  now: Date,
+) {
+  stale.refreshing = true;
+  const at = Date.now();
   const line = agentQueuedRunLine(db, issuesSvc, agent, now);
-  lineCache.set(key, { at, line });
-  line.catch(() => { if (lineCache.get(key)?.line === line) lineCache.delete(key); });
-  return line;
+  line.then(
+    () => { if (lineCache.get(key) === stale) lineCache.set(key, { at, line, settled: true, refreshing: false }); },
+    // Keep the last line; the next read past the TTL tries again.
+    () => { stale.refreshing = false; },
+  );
 }
 
 /** Test hook: forget memoized lines. */

@@ -29,5 +29,7 @@ export function hasStoppedLocalProcessTree(
     try { probe(pid); return false; }
     catch (error) { return (error as NodeJS.ErrnoException | null)?.code === "ESRCH"; }
   };
+  // No reuse rule (`recordedGroupBelongsToRun`) here: this runs moments after the
+  // adapter closed, while its group id cannot yet belong to anyone else.
   return absent(identity.processPid!) && absent(-identity.processGroupId!);
 }

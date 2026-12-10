@@ -839,11 +839,19 @@ export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit
 export const BACKLOG_CONTINUATIONS_PER_MINUTE = 10;
 const BACKLOG_CONTINUATIONS_PER_PASS = 5;
 
-/** Held records the backlog pass leaves for a person (older, or not an interruption). */
-async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<number> {
-  const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(issueRecoveryActions)
+/**
+ * Held records the backlog pass leaves for a person (older, or not an interruption).
+ * Two statements: in one, the planner misestimates the negated eligibility and
+ * scans every run once per held record (minutes under load).
+ */
+export async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<number> {
+  const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), sql`not ${recentInterruptionSourceSql(now)}`));
+    .where(heldExecutionWhere());
+  if (!held.length) return 0;
+  const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(issueRecoveryActions)
+    .where(and(sql`${issueRecoveryActions.id} = any(${sql.param(held.map(record => record.id))}::uuid[])`,
+      sql`not ${recentInterruptionSourceSql(now)}`));
   return Number(row?.count ?? 0);
 }
 

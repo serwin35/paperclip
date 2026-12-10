@@ -4,9 +4,9 @@ import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
 import { unionAll } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { readProcessStartedAt } from "./hot-restart.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { createRunProcessProbes, recordedRunProcessesAlive, type RunProcessProbes } from "./run-process-group-liveness.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
@@ -139,16 +139,6 @@ export function conversationRecoveryActionPredicate() {
   );
 }
 
-/** OS liveness probes do not signal or stop the process. Unknown ownership holds. */
-function processMayBeAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_CONVERSATION_ADAPTER_SET: ReadonlySet<string> = new Set(LOCAL_CONVERSATION_ADAPTER_TYPES);
 const localConversationAdaptersSql = sql.join(
@@ -170,6 +160,7 @@ type OwnershipCandidateRow = {
   processPid: number | null;
   processGroupId: number | null;
   processStartedAt: Date | null;
+  finishedAt: Date | null;
   resultJson: Record<string, unknown> | null;
   activeLease: boolean;
 };
@@ -178,6 +169,7 @@ async function evaluateConversationOwnershipCandidates(
   db: Db,
   companyId: string,
   byIssue: ReadonlyMap<string, OwnershipCandidateRow[]>,
+  probes: RunProcessProbes,
 ): Promise<Map<string, ConversationOwnershipBlocker>> {
   const result = new Map<string, ConversationOwnershipBlocker>();
   const recoveryLeaseRunIds = [...new Set(
@@ -219,14 +211,9 @@ async function evaluateConversationOwnershipCandidates(
         // A separate local lease keeps the existing host process checks below.
         if (leases.every(lease => lease.provider !== "local")) continue;
       }
-      let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
-      if (pidAlive && run.processStartedAt) {
-        // A recycled PID cannot keep an old task blocked. An unreadable identity
-        // stays conservative; the original process may still own execution.
-        const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-        if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
-      }
-      const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
+      // Reused process and group ids cannot keep an old task blocked. Unreadable
+      // evidence stays conservative; the original process may still own execution.
+      const { processAlive: pidAlive, groupAlive } = await recordedRunProcessesAlive(run, probes);
       if (pidAlive || groupAlive || run.activeLease) {
         result.set(issueId, {
           runId: run.id,
@@ -258,12 +245,13 @@ export async function listConversationOwnershipBlockers(
   db: Db,
   companyId: string,
   issueIds: readonly string[],
+  probes: RunProcessProbes = createRunProcessProbes(),
 ): Promise<Map<string, ConversationOwnershipBlocker>> {
   const uniqueIds = [...new Set(issueIds)];
   const result = new Map<string, ConversationOwnershipBlocker>();
   if (!uniqueIds.length) return result;
   if (uniqueIds.length === 1) {
-    const blocker = await getConversationOwnershipBlocker(db, companyId, uniqueIds[0]!);
+    const blocker = await getConversationOwnershipBlocker(db, companyId, uniqueIds[0]!, probes);
     if (blocker) result.set(uniqueIds[0]!, blocker);
     return result;
   }
@@ -300,6 +288,7 @@ export async function listConversationOwnershipBlockers(
     processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt,
+    finishedAt: heartbeatRuns.finishedAt,
     resultJson: ownershipResultJson.as("ownership_result_json"),
     claimedAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`.as("claimed_adapter_type"),
     activeLease: sql<boolean>`(${unsettledLeaseProbe.present} is not null)`.as("ownership_active_lease"),
@@ -348,13 +337,18 @@ export async function listConversationOwnershipBlockers(
   for (const list of byIssue.values()) {
     list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0));
   }
-  return evaluateConversationOwnershipCandidates(db, companyId, byIssue);
+  return evaluateConversationOwnershipCandidates(db, companyId, byIssue, probes);
 }
 
 /** A terminal conversation row does not prove that its execution authority ended.
  * Other adapters keep their existing bootstrap and ownership protocols.
  */
-export async function getConversationOwnershipBlocker(db: Db, companyId: string, issueId: string) {
+export async function getConversationOwnershipBlocker(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  probes: RunProcessProbes = createRunProcessProbes(),
+) {
   const activeLease = sql<boolean>`exists (select 1 from ${environmentLeases}
     where ${environmentLeases.companyId} = "heartbeat_runs"."company_id"
       and ${environmentLeases.heartbeatRunId} = "heartbeat_runs"."id"
@@ -368,6 +362,7 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
+      finishedAt: heartbeatRuns.finishedAt,
       resultJson: ownershipResultJson.as("ownership_result_json"),
     },
     activeLease,
@@ -388,6 +383,7 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
     db,
     companyId,
     new Map([[issueId, candidates.map(({ run, activeLease: leaseHeld }) => ({ ...run, activeLease: Boolean(leaseHeld) }))]]),
+    probes,
   );
   return evaluated.get(issueId) ?? null;
 }

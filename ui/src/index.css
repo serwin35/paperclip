@@ -257,6 +257,7 @@
   --scrollbar-thumb-hover: oklch(0.6 0 0);
   --scrollbar-size: 8px;
   --scrollbar-radius: 999px;
+  --gallery-scrollbar-inset: 4px;
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
@@ -461,7 +462,8 @@
   /* Synthetic thread playback cadence; no provider or runtime is involved. */
   --motion-sandbox-stream-tick: 40ms;
   --motion-sandbox-word-tick: 60ms;
-  --motion-conversation-word-fade: 320ms;
+  --motion-conversation-word-fade: 400ms;
+  --motion-conversation-word-stagger: 45ms;
   --conversation-word-start-opacity: 0.08;
   --motion-conversation-tool-shimmer: 2.5s;
   --motion-sandbox-playback-step: 4s;
@@ -535,11 +537,13 @@
   --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr)); /* one column still fits a 320px phone */
   --artifact-frame-h: 254px;
   --artifact-tile-h: 370px;
+  --artifact-art-zoom: 1;
   --artifact-tile-radius: 12px;
   --artifact-tile-hover: var(--accent);
   --artifact-pill: var(--muted);
   --artifact-pill-hover: var(--border); /* the light hover fill is --muted's value, so the pill steps down while hovered */
   --artifact-pill-ink: var(--foreground);
+  --artifact-pill-active: color-mix(in oklab, var(--foreground) 14%, transparent);
   --artifact-row: var(--muted);
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
@@ -1164,6 +1168,27 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .dark *::-webkit-scrollbar-thumb:hover {
   background: oklch(0.5 0 0);
+}
+
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar {
+  width: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+  height: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-track {
+  background: transparent;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+  border: var(--gallery-scrollbar-inset) solid transparent;
+  border-radius: var(--scrollbar-radius);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* Auto-hide scrollbar: thin, stable gutter with the thumb visible only on hover */
@@ -4507,13 +4532,13 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
 [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] {
   animation: conversation-word-in var(--motion-conversation-handoff-fade) var(--motion-ease-out) both;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word {
-  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-out) both;
+.conversation-stream-word {
+  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word { animation: none; }
+  .conversation-stream-word { animation: none; }
   html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;
@@ -5273,8 +5298,18 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   background: var(--artifact-pill);
   color: var(--artifact-pill-ink);
 }
-.artifact-tile:is(:hover, :focus-visible) .artifact-pill {
+.artifact-tile:is(:hover, :has([data-artifact-tile-control]:focus-visible)) .artifact-pill {
   background: var(--artifact-pill-hover);
+}
+.artifact-tile [data-artifact-pill].artifact-pill:is(:hover, :focus-visible) {
+  background: var(--artifact-pill-active);
+}
+[data-artifact-layout="compact"] {
+  --artifact-grid-min: 180px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.7;
+  --artifact-frame-h: 178px;
+  --artifact-tile-h: 300px;
 }
 [data-artifact-rotate] {
   transform: rotate(var(--artifact-base, 0deg));
@@ -5283,13 +5318,13 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   :is(.artifact-tile, .empty-state-artwork) :is([data-artifact-rotate][data-artifact-spread], [data-artifact-front]) {
     transition: transform var(--artifact-hover-ease);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
     transform: translateY(-6px);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
     transform: rotate(calc(var(--artifact-base, 0deg) + 5deg));
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
     transform: rotate(calc(var(--artifact-base, 0deg) - 5deg));
   }
 }
@@ -6066,3 +6101,160 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 .routine-table { min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
+
+/* Animated connecting card for managed Slack setup. */
+:root {
+  --slack-connecting-track-width: calc(var(--spacing) * 18);
+  --slack-connecting-dot-size: calc(var(--spacing) * 1.5);
+  --slack-connecting-glow-width: calc(var(--spacing) * 64);
+  --slack-connecting-glow-height: calc(var(--spacing) * 32);
+  --slack-connecting-pill-radius: 9999px;
+  --slack-connecting-ring-duration: 2.4s;
+  --slack-connecting-ring-delay: calc(var(--slack-connecting-ring-duration) * 0.5);
+  --slack-connecting-beam-duration: 1.8s;
+  --slack-connecting-dot-duration: 1.4s;
+  --slack-connecting-dot-delay-step: 0.22s;
+  --slack-connecting-ellipsis-duration: 1.5s;
+  --slack-connecting-ellipsis-delay-step: 0.25s;
+  --slack-connecting-sheen-duration: 2.6s;
+  --slack-connecting-glow-duration: 2.8s;
+  --slack-connecting-accent: color-mix(in oklab, var(--foreground) 26%, transparent);
+  --slack-connecting-glow: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --slack-connecting-sheen: color-mix(in oklab, var(--foreground) 45%, transparent);
+}
+@keyframes slack-connecting-sheen {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(200%); }
+}
+@keyframes slack-connecting-glow-pulse {
+  0%, 100% { opacity: 0.45; transform: translateX(-50%) scale(0.96); }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.04); }
+}
+@keyframes slack-connecting-ring {
+  0% { transform: scale(1); opacity: 0.55; }
+  75%, 100% { transform: scale(1.22); opacity: 0; }
+}
+@keyframes slack-connecting-beam {
+  0% { transform: translateX(-120%); opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateX(220%); opacity: 0; }
+}
+@keyframes slack-connecting-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: scale(0.8); }
+  35% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes slack-connecting-ellipsis {
+  0%, 75%, 100% { opacity: 0.2; }
+  30% { opacity: 1; }
+}
+.slack-connecting-sheen {
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 1px;
+  overflow: hidden;
+}
+.slack-connecting-sheen::after {
+  content: "";
+  display: block;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--slack-connecting-sheen), transparent);
+  animation: slack-connecting-sheen var(--slack-connecting-sheen-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-glow {
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: var(--slack-connecting-glow-width);
+  height: var(--slack-connecting-glow-height);
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse at top, var(--slack-connecting-glow) 0%, transparent 72%);
+  animation: slack-connecting-glow-pulse var(--slack-connecting-glow-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ring {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-2xl);
+  border: 1px solid var(--slack-connecting-accent);
+  animation: slack-connecting-ring var(--slack-connecting-ring-duration) var(--motion-ease-out-expo) infinite;
+}
+.slack-connecting-ring-delayed {
+  animation-delay: var(--slack-connecting-ring-delay);
+}
+.slack-connecting-track {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--slack-connecting-track-width);
+  height: calc(var(--spacing) * 6);
+  flex-shrink: 0;
+}
+.slack-connecting-rail {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-50%);
+  background: var(--border);
+}
+.slack-connecting-beam {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  overflow: hidden;
+  border-radius: var(--slack-connecting-pill-radius);
+}
+.slack-connecting-beam::after {
+  content: "";
+  display: block;
+  width: 45%;
+  height: 100%;
+  border-radius: var(--slack-connecting-pill-radius);
+  background: linear-gradient(90deg, transparent, var(--foreground), transparent);
+  animation: slack-connecting-beam var(--slack-connecting-beam-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot {
+  width: var(--slack-connecting-dot-size);
+  height: var(--slack-connecting-dot-size);
+  border-radius: var(--slack-connecting-pill-radius);
+  background: var(--foreground);
+  box-shadow: 0 0 0 2px var(--card);
+  animation: slack-connecting-dot var(--slack-connecting-dot-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-dot-2 { animation-delay: var(--slack-connecting-dot-delay-step); }
+.slack-connecting-dot-3 { animation-delay: calc(var(--slack-connecting-dot-delay-step) * 2); }
+.slack-connecting-ellipsis-dot {
+  animation: slack-connecting-ellipsis var(--slack-connecting-ellipsis-duration) var(--motion-ease-standard) infinite;
+}
+.slack-connecting-ellipsis-dot-2 { animation-delay: var(--slack-connecting-ellipsis-delay-step); }
+.slack-connecting-ellipsis-dot-3 { animation-delay: calc(var(--slack-connecting-ellipsis-delay-step) * 2); }
+@media (prefers-reduced-motion: reduce) {
+  .slack-connecting-sheen::after,
+  .slack-connecting-glow,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after,
+  .slack-connecting-dot,
+  .slack-connecting-ellipsis-dot {
+    animation: none;
+  }
+  .slack-connecting-sheen::after,
+  .slack-connecting-ring,
+  .slack-connecting-beam::after {
+    opacity: 0;
+  }
+  .slack-connecting-dot {
+    opacity: 0.55;
+    transform: none;
+  }
+  .slack-connecting-ellipsis-dot {
+    opacity: 1;
+  }
+}

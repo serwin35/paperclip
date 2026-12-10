@@ -14,7 +14,7 @@ const HOT_RESTART_LOCK_SUFFIX = ".lock";
 const HOT_RESTART_LOCK_STALE_MS = 30_000;
 const HOT_RESTART_LOCK_TIMEOUT_MS = 10_000;
 
-type ProcessCommandRunner = (command: string, args: string[]) => Promise<string>;
+type ProcessCommandRunner = (command: string, args: string[], env?: Record<string, string>) => Promise<string>;
 
 export type HotRestartIntentRun = {
   runId: string;
@@ -156,7 +156,7 @@ function isProcessAlive(pid: number) {
   }
 }
 
-function runProcessCommand(command: string, args: string[]) {
+function runProcessCommand(command: string, args: string[], env?: Record<string, string>) {
   return new Promise<string>((resolve, reject) => {
     execFile(
       command,
@@ -165,6 +165,7 @@ function runProcessCommand(command: string, args: string[]) {
         encoding: "utf8",
         timeout: 1_500,
         windowsHide: true,
+        ...(env ? { env: { ...process.env, ...env } } : {}),
       },
       (error, stdout) => {
         if (error) reject(error);
@@ -191,8 +192,11 @@ export async function readProcessStartedAt(
   }
 
   if (["darwin", "freebsd", "openbsd", "aix", "sunos"].includes(platform)) {
-    const stdout = await runCommand("ps", ["-o", "lstart=", "-p", String(pid)]);
-    const startedAt = asDateString(stdout.trim());
+    // UTC and the C locale, as in `listProcessTable`: a local time is ambiguous in
+    // the repeated hour when daylight saving time ends, and a localized day name
+    // (`śr.`) does not parse at all.
+    const stdout = await runCommand("ps", ["-o", "lstart=", "-p", String(pid)], { LC_ALL: "C", TZ: "UTC" });
+    const startedAt = asDateString(`${stdout.trim()} UTC`);
     if (!startedAt) {
       throw new Error(`Could not parse ${platform} process start time for PID ${pid}`);
     }

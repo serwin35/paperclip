@@ -15,7 +15,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./ex
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import {
-  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
+  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, countHeldExecutionsLeftAlone, ensureFreshContinuation,
   resetBacklogContinuationPacingForTests,
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
@@ -341,6 +341,19 @@ suite("fresh-continuation fallback", () => {
         .toEqual({ status: before[index]!.status, evidence: before[index]!.evidence, updatedAt: before[index]!.updatedAt });
     }
   }, 120_000);
+
+  it("counts the held records the backlog pass leaves for a person: older ones and ones that were not an interruption", async () => {
+    expect(await countHeldExecutionsLeftAlone(db, new Date())).toBe(0);
+    const HOUR = 60 * 60_000;
+    const recent = await heldBacklog("native_restart_recovery_blocked", 1 * HOUR);
+    await heldBacklog("native_restart_recovery_blocked", 3 * 24 * HOUR);
+    await heldBacklog("adapter_failed", 2 * HOUR);
+    // Not held any more (its task is done): neither listed nor counted, though it is old.
+    const finished = await heldBacklog("native_restart_recovery_blocked", 4 * 24 * HOUR);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, finished.issueId));
+    expect(await countHeldExecutionsLeftAlone(db, new Date())).toBe(2);
+    expect(await heldExecutionsAwaitingFreshContinuation(db, new Date(), 10)).toEqual([expect.objectContaining({ id: recent.actionId })]);
+  }, 60_000);
 
   it("paces the held backlog to ten continuations a minute per server", async () => {
     const records = [];

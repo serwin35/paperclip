@@ -128,6 +128,14 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
   // A finite remaining inspection page is work; a surfaced foreign owner is not
   // a timer. The existing cursor is cleared after the last lookahead page.
   if (abandonedOwnerReleaseCursor !== null) return new Date();
+  // Observed owners are few (one per dispatched run) while failed runs pile up.
+  // Started from the runs, the lookups below scanned every run and read its
+  // TOASTed result; started from these ids they stay on primary keys.
+  const observed = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
+      isNotNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt)));
+  if (!observed.length) return null;
+  const observedOwner = sql`${nativeRunFinalizations.runId} = any(${sql.param(observed.map(row => row.runId))}::uuid[])`;
   const local = await localOwnerSpaceCondition();
   // Notifications can coalesce while a partial page advances. A lower-sorting
   // arrival without any active attention remains durable inspection work, so
@@ -135,7 +143,7 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
   const [unattended] = await db.select({ at: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
-    .where(and(abandonedOwnerCondition(), sql`not coalesce(${local}, false)`,
+    .where(and(observedOwner, abandonedOwnerCondition(), sql`not coalesce(${local}, false)`,
       sql`${nativeRunFinalizations.leaseOwner} not like 'native-finalizer:%'`,
       sql`${nativeRunFinalizations.leaseOwner} not like 'native-cleanup:%'`,
       sql`not exists (select 1 from ${issueRecoveryActions} attention
@@ -147,12 +155,12 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
   const [row] = await db.select({ at: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
-    .where(and(abandonedOwnerCondition(), sql`coalesce(${local}, false)`))
+    .where(and(observedOwner, abandonedOwnerCondition(), sql`coalesce(${local}, false)`))
     .orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
   const [superseded] = await db.select({ at: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
-    .where(and(abandonedOwnerCondition(), sql`not coalesce(${local}, false)`, sql`not ${quietNamespaceOwner()}`,
+    .where(and(observedOwner, abandonedOwnerCondition(), sql`not coalesce(${local}, false)`, sql`not ${quietNamespaceOwner()}`,
       supersededForeignOwner(new Date()))).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
   const dates = [unattended?.at, row?.at,
     superseded?.at ? new Date(superseded.at.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) : null]

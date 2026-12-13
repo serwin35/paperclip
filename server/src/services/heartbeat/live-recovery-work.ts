@@ -78,6 +78,10 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
           const page = await loadSettled(scope, cursor);
           if (page.complete) cursors.delete(key); else cursors.set(key, page.rows.at(-1)!.id);
           return { complete: page.complete, rows: applySettledOutcomes(key, scope, page.rows, page.complete) };
+        } else if (kind === "question") {
+          const page = await loadQuestions(scope, cursor);
+          if (page.complete) cursors.delete(key); else cursors.set(key, page.rows.at(-1)!.id);
+          return page;
         } else {
           const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
             nextAttemptAt: nativeRunFinalizations.nextAttemptAt, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
@@ -90,11 +94,8 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
                 legacyWorkspaceRecoveryNotMigrated(),
                 eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
                 sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`)
-                : kind === "question" ? and(or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-                    pendingFailedNativeRetryCancellationCondition()),
-                  sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
-                  : and(eq(heartbeatRuns.status, "running"),
-                    sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
+                : and(eq(heartbeatRuns.status, "running"),
+                  sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"
             ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now() }));
@@ -102,6 +103,34 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
         return { complete, rows };
+    }
+    /**
+     * Question cancellations live on unfinished runs or on failed native runs
+     * whose retry is still open. One OR over both made the planner walk the
+     * whole run primary key and read every run's TOASTed context snapshot, so
+     * each source is read through its own index and the pages are merged.
+     */
+    async function loadQuestions(scope: Scope | undefined, cursor: string | undefined) {
+      const bounds = and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+        scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined, cursor ? gt(heartbeatRuns.id, cursor) : undefined);
+      const asked = sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`;
+      const unfinished = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
+        .where(and(bounds, inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]), asked))
+        .orderBy(asc(heartbeatRuns.id)).limit(100);
+      // The join only narrows the failed runs to those with an open retry
+      // finalization; the shared condition below stays the authority.
+      const failed = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+          eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+        .where(and(bounds, isNull(nativeRunFinalizations.resultId),
+          or(eq(nativeRunFinalizations.phase, "retryable_failure"), and(eq(nativeRunFinalizations.phase, "terminal_failure"),
+            eq(nativeRunFinalizations.failureCode, "native_retry_cancelled"))),
+          pendingFailedNativeRetryCancellationCondition(), asked))
+        .orderBy(asc(heartbeatRuns.id)).limit(100);
+      const merged = [...new Map([...unfinished, ...failed].map(row => [row.id, row])).values()]
+        .sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+      const complete = unfinished.length < 100 && failed.length < 100 && merged.length <= 100;
+      return { complete, rows: merged.slice(0, 100).map(row => ({ ...row, dueAt: Date.now() })) };
     }
     async function loadSettled(scope: Scope | undefined, cursor: string | undefined) {
       const bounds = and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,

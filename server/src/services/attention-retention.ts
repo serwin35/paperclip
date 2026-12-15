@@ -57,15 +57,22 @@ const sourceTables: Record<Kind, SQL> = {
 // `source_id` is its text form. `where` holds the source's own eligibility.
 // `issueIn` replaces `issueId in (...)` where that form cannot use an index.
 // `issueScopedWhere` replaces `where` when the page is scoped to issues.
+// `pageKey` orders the page and bounds it by the cursor; the default is the text
+// form of `id`, which is the order of `source_id`.
+// `pagedFrom` replaces `from` and `where` for a page that has no issue scope and
+// no single source. It reads the rows in `pageKey` order from `after` on.
 type Source = { from: SQL; id: SQL; companyId: SQL; activityAt: SQL; issueId: SQL; where: SQL; issueScopedWhere?: SQL;
-  issueIn?: (issueIds: SQL, companyId: string | null | undefined) => SQL };
-// The retry exhaustion receipt of run `r`. Keep the receipt filters as SQL
-// literals. They must imply the predicate of the partial index
+  issueIn?: (issueIds: SQL, companyId: string | null | undefined) => SQL;
+  pageKey?: { order: SQL; after: (sourceId: string) => SQL };
+  pagedFrom?: (companyId: string | null | undefined, after: string | undefined) => { from: SQL; where: SQL } };
+// The retry exhaustion receipt `e`. Keep the receipt filters as SQL literals.
+// They must imply the predicate of the partial index
 // heartbeat_run_events_retry_exhausted_idx; a bound parameter stops a generic
 // prepared plan from using that index.
+const exhaustionReceipt = sql`e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)}`;
 const exhaustedRun = (fence: SQL) => sql`r.status in ('failed', 'timed_out') and exists (
       select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
-        and e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)}${fence})`;
+        and ${exhaustionReceipt}${fence})`;
 const sources: Record<Kind, Source> = {
   decision: { from: sql`decisions d`, id: sql`d.id`, companyId: sql`d.company_id`, activityAt: sql`d.updated_at`,
     issueId: sql`d.origin_issue_id::text`, where: sql`d.status = 'open'` },
@@ -84,13 +91,45 @@ const sources: Record<Kind, Source> = {
     // Equal to `issueId in (...)`. Each half matches one expression index on
     // heartbeat_runs, and the snapshot is tested only in this subquery, so the
     // planner cannot apply the test to every exhausted run it reads by id.
+    // Most runs found by `taskId` carry the same id as `issueId` and are already
+    // in the first half. Testing `issueId is null` on them unpacks a large
+    // out-of-line snapshot per run only to drop it, so the second half first
+    // drops the runs of the first half by id. `offset 0` keeps the snapshot test
+    // above that exclusion. The halves stay disjoint, so the result is unchanged.
     issueIn: (issueIds, companyId) => {
       const company = companyId == null ? sql`` : sql`m.company_id = ${companyId}::uuid and `;
       return sql`r.id in (
-        select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' in (${issueIds})
+        with issue_runs as materialized (
+          select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' in (${issueIds}))
+        select issue_runs.id from issue_runs
         union all
-        select m.id from heartbeat_runs m where ${company}m.context_snapshot->>'issueId' is null
-          and m.context_snapshot->>'taskId' in (${issueIds}))`;
+        select t.id from (select m.id, m.context_snapshot from heartbeat_runs m
+          where ${company}m.context_snapshot->>'taskId' in (${issueIds}) and m.id not in (select issue_runs.id from issue_runs)
+          offset 0) t
+        where t.context_snapshot->>'issueId' is null)`;
+    },
+    // The page is ordered by the uuid, not by its text, so that it can follow the
+    // receipt index, which holds run ids in uuid order. The keyset compares
+    // `source_id` as text. Paperclip creates its database with the C collation
+    // (packages/db/src/client.ts), under which the text of a canonical uuid sorts
+    // as the uuid does: the dashes stand at fixed places and the other characters
+    // are lowercase hex digits. A collation that sorts digits numerically, which
+    // a database created outside Paperclip could have, would break that. A test
+    // pins the order against the database.
+    pageKey: { order: sql`r.id`, after: sourceId => sql`r.id > ${sourceId}::uuid` },
+    // Without an issue scope the page starts from the receipts of the company in
+    // run id order and stops after one page. Starting from the runs and probing
+    // each for a receipt reads every exhausted run of the company and only then
+    // sorts. A page across companies still reads every receipt and sorts.
+    pagedFrom: (companyId, after) => {
+      const company = companyId == null ? sql`` : sql`e.company_id = ${companyId}::uuid and `;
+      const cursor = after === undefined ? sql`` : sql` and e.run_id > ${after}::uuid`;
+      return {
+        from: sql`(select distinct e.company_id, e.run_id from heartbeat_run_events e
+          where ${company}${exhaustionReceipt}${cursor} order by e.company_id, e.run_id) receipt
+          inner join heartbeat_runs r on r.company_id = receipt.company_id and r.id = receipt.run_id`,
+        where: sql`r.status in ('failed', 'timed_out')`,
+      };
     },
     where: exhaustedRun(sql``),
     // The scoped issues have a few hundred runs and the company has thousands of
@@ -130,7 +169,11 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
   if (sourceId !== undefined && !CANONICAL_UUID.test(sourceId)) return null;
   const branches = selected.map(kind => {
     const source = sources[kind];
-    const conditions: SQL[] = [issueIds.length ? source.issueScopedWhere ?? source.where : source.where, sql`company.status = 'active'`];
+    const pageKey = source.pageKey ?? { order: sql`${source.id}::text`, after: (id: string) => sql`${source.id}::text > ${id}` };
+    const paged = !issueIds.length && sourceId === undefined
+      ? source.pagedFrom?.(scope.companyId, cursor?.sourceKind === kind ? cursor.sourceId : undefined) : undefined;
+    const conditions: SQL[] = [paged?.where ?? (issueIds.length ? source.issueScopedWhere ?? source.where : source.where),
+      sql`company.status = 'active'`];
     if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
     if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
     if (issueIds.length) {
@@ -139,15 +182,15 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     }
     // Blocker attention re-reads retention for its terminal source in eligible().
     if (kind !== "blocker_attention") conditions.push(sql`(retention.id is null or retention.keep = false) and retention.archived_at is null`);
-    if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
+    if (cursor?.sourceKind === kind) conditions.push(pageKey.after(cursor.sourceId));
     const retention = kind === "blocker_attention" ? sql`` : sql`left join decision_retention retention on retention.company_id = ${source.companyId}
       and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
     return sql`(select ${kind}::text as source_kind, page.id::text as source_id, ${source.companyId} as company_id,
         ${source.activityAt} as activity_at, ${source.issueId} as issue_id
       from (select ${source.id} as id
-        from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
+        from ${paged?.from ?? source.from} inner join companies company on company.id = ${source.companyId} ${retention}
         where ${sql.join(conditions, sql` and `)}
-        order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE}) page
+        order by ${pageKey.order} limit ${CANDIDATE_PAGE_SIZE}) page
       inner join ${source.from} on ${source.id} = page.id)`;
   });
   return sql`with source_candidates(source_kind, source_id, company_id, activity_at, issue_id) as (${sql.join(branches, sql` union all `)})

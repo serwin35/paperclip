@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, decisionRetention, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { listAttentionRetentionCandidates } from "../services/attention-retention.js";
+import { ATTENTION_RETENTION_KIND_ORDER, listAttentionRetentionCandidates } from "../services/attention-retention.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_RETENTION_CANDIDATES_TEST_DATABASE_URL");
 const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -140,5 +140,118 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       .map(row => Object.values(row)[0]).join("\n");
     expect(plan).toMatch(/SubPlan \d+\n\s+->[^\n]* on heartbeat_run_events e/);
     expect(await failedRuns({ companyId: owner.companyId, issueIds: [issue] })).toEqual([{ sourceId: scopedRun, issueId: issue }]);
+  });
+
+  it("counts a run found by both its issue id and its task id once", async () => {
+    const owner = await seedCompany();
+    const issue = randomUUID(), other = randomUUID();
+    const both = await exhaustedRun(owner, { issueId: issue, taskId: issue });
+    const byTask = await exhaustedRun(owner, { taskId: issue });
+    await exhaustedRun(owner, { issueId: other, taskId: issue });
+    expect(await failedRuns({ companyId: owner.companyId, issueIds: [issue] }))
+      .toEqual([both, byTask].sort().map(sourceId => ({ sourceId, issueId: issue })));
+    expect(await failedRuns({ companyId: owner.companyId, issueIds: [issue, other] })).toHaveLength(3);
+  });
+
+  it("drops the runs of the issue half before it tests the snapshot in the task half", async () => {
+    const owner = await seedCompany();
+    const scoped = (await candidateSqlOf({ companyId: owner.companyId, issueIds: [randomUUID()] }))!.text;
+    const taskHalf = scoped.slice(scoped.indexOf("select t.id from"));
+    expect(taskHalf.indexOf("not in (select issue_runs.id from issue_runs)")).toBeGreaterThan(-1);
+    expect(taskHalf.indexOf("not in (select issue_runs.id from issue_runs)"))
+      .toBeLessThan(taskHalf.indexOf("offset 0) t"));
+    expect(taskHalf.indexOf("offset 0) t")).toBeLessThan(taskHalf.indexOf("t.context_snapshot->>'issueId' is null"));
+  });
+
+  // The run scan the receipt-driven page replaced: every exhausted run of the
+  // scope, in the text order of its id. The pages must add up to it.
+  async function referenceFailedRuns(companyId?: string) {
+    const company = companyId ? sql`and r.company_id = ${companyId}::uuid` : sql``;
+    const rows = await db.execute(sql`select r.id::text as id from heartbeat_runs r
+      inner join companies company on company.id = r.company_id
+      left join decision_retention retention on retention.company_id = r.company_id
+        and retention.source_kind = 'failed_run' and retention.source_id = r.id::text
+      where r.status in ('failed', 'timed_out') and exists (select 1 from heartbeat_run_events e
+          where e.company_id = r.company_id and e.run_id = r.id and e.event_type = 'lifecycle'
+            and e.message like 'Bounded retry exhausted%')
+        and company.status = 'active' ${company} and (retention.id is null or retention.keep = false)
+        and retention.archived_at is null
+      order by r.id::text`) as unknown as Array<{ id: string }>;
+    return rows.map(row => row.id);
+  }
+
+  async function pagedFailedRuns(companyId?: string, sourceKind: "failed_run" | undefined = "failed_run") {
+    const ids: string[] = [];
+    let cursor: Parameters<typeof listAttentionRetentionCandidates>[2];
+    for (;;) {
+      const page = await listAttentionRetentionCandidates(db, { companyId, sourceKind }, cursor);
+      expect(page.every(candidate => candidate.sourceKind === "failed_run")).toBe(true);
+      ids.push(...page.map(candidate => candidate.sourceId));
+      if (page.length < 100) return ids;
+      cursor = { sourceKind: "failed_run", sourceId: page[page.length - 1]!.sourceId };
+    }
+  }
+
+  it("pages runs without an issue scope from their receipts as the run scan did", async () => {
+    const owner = await seedCompany();
+    const decoy = await seedCompany();
+    const statuses = ["failed", "timed_out", "succeeded"];
+    const runs = await db.insert(heartbeatRuns).values(Array.from({ length: 450 }, (_, index) => ({
+      ...owner, status: statuses[index % 3]!, contextSnapshot: { issueId: randomUUID() },
+    }))).returning({ id: heartbeatRuns.id });
+    const decoyRuns = await db.insert(heartbeatRuns).values(Array.from({ length: 30 }, () => ({
+      ...decoy, status: "failed", contextSnapshot: {},
+    }))).returning({ id: heartbeatRuns.id });
+    const receipt = (run: string, who: { companyId: string; agentId: string }, seq: number, message = "Bounded retry exhausted after 3 attempts") =>
+      ({ ...who, runId: run, seq, eventType: "lifecycle", message });
+    await db.insert(heartbeatRunEvents).values([
+      // Every fifth run has no receipt, every seventh has two.
+      ...runs.filter((_, index) => index % 5 !== 0).map(run => receipt(run.id, owner, 1)),
+      ...runs.filter((_, index) => index % 7 === 0).map(run => receipt(run.id, owner, 2)),
+      // Neither an unrelated lifecycle event nor a receipt filed under another company counts.
+      ...runs.filter((_, index) => index % 5 === 0).slice(0, 10).map(run => receipt(run.id, owner, 3, "Run failed")),
+      ...runs.filter((_, index) => index % 5 === 0).slice(10, 20).map(run => receipt(run.id, decoy, 4)),
+      ...decoyRuns.map(run => receipt(run.id, decoy, 1)),
+    ]);
+    const retention = { companyId: owner.companyId, sourceKind: "failed_run", sourceActivityAt: new Date() };
+    await db.insert(decisionRetention).values([
+      ...runs.slice(0, 40).filter((_, index) => index % 4 === 1).map(run => ({ ...retention, sourceId: run.id, keep: true })),
+      ...runs.slice(40, 80).filter((_, index) => index % 4 === 1).map(run => ({ ...retention, sourceId: run.id, keep: false, archivedAt: new Date() })),
+      ...runs.slice(80, 120).filter((_, index) => index % 4 === 1).map(run => ({ ...retention, sourceId: run.id, keep: false })),
+    ]);
+
+    const expected = await referenceFailedRuns(owner.companyId);
+    expect(expected.length).toBeGreaterThan(200);
+    expect(await pagedFailedRuns(owner.companyId)).toEqual(expected);
+    expect(await pagedFailedRuns(owner.companyId, undefined)).toEqual(expected);
+    const everyCompany = await referenceFailedRuns();
+    expect(everyCompany.length).toBe(expected.length + decoyRuns.length);
+    expect(await pagedFailedRuns()).toEqual(everyCompany);
+
+    const unscoped = (await candidateSqlOf({ companyId: owner.companyId }))!.text;
+    const page = unscoped.slice(unscoped.indexOf("from (select"), unscoped.indexOf(") page"));
+    expect(page).toMatch(/^from \(select r\.id as id\s+from \(select distinct e\.company_id, e\.run_id from heartbeat_run_events e/);
+    expect(page).toContain("r.company_id = receipt.company_id and r.id = receipt.run_id");
+    expect(page).toMatch(/order by r\.id limit/);
+  });
+
+  it("orders a uuid as its text and the source kinds as the code does", async () => {
+    // The keyset compares source_id as text while the failed_run page follows
+    // the uuid order of the receipt index. Databases Paperclip creates use the
+    // C collation; the ICU root collation is checked too where the server has it.
+    const [icu] = await db.execute(sql`select 1 from pg_collation where collname = 'und-x-icu'`) as unknown as unknown[];
+    const collations = [sql``, sql` collate "C"`, ...(icu ? [sql` collate "und-x-icu"`] : [])];
+    const ids = sql.join(Array.from({ length: 2_000 }, () => sql`(${randomUUID()}::uuid)`), sql`, `);
+    const byUuid = (await db.execute(sql`select id::text as id from (values ${ids}) v(id) order by v.id`) as unknown as Array<{ id: string }>)
+      .map(row => row.id);
+    const kindValues = sql.join([...ATTENTION_RETENTION_KIND_ORDER].reverse().map(kind => sql`(${kind}::text)`), sql`, `);
+    for (const collation of collations) {
+      const byText = (await db.execute(sql`select id::text as id from (values ${ids}) v(id) order by v.id::text${collation}`) as unknown as Array<{ id: string }>)
+        .map(row => row.id);
+      expect(byText).toEqual(byUuid);
+      const kinds = (await db.execute(sql`select kind from (values ${kindValues}) v(kind) order by v.kind${collation}`) as unknown as Array<{ kind: string }>)
+        .map(row => row.kind);
+      expect(kinds).toEqual([...ATTENTION_RETENTION_KIND_ORDER]);
+    }
   });
 });

@@ -4850,6 +4850,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 shouldUseIsolatedTaskDirectory({
                   trustPreset: trustPreset.kind,
                   environmentDriver,
+                  adapterType: agent.adapterType,
                   mode: resolvedMode,
                   hasProjectWorkspace: false,
                   projectWorkspaceId: issue.projectWorkspaceId,

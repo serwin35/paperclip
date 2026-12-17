@@ -448,6 +448,7 @@ export {
 
 export {
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -533,6 +534,8 @@ export {
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultItemSchema,
   requestItemVerdictsResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   createIssueThreadInteractionSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
@@ -543,6 +546,7 @@ export {
   withdrawIssueThreadInteractionSchema,
   respondIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   linkIssueApprovalSchema,
   createIssueAttachmentMetadataSchema,
   issueDocumentFormatSchema,
@@ -571,6 +575,7 @@ export {
   type WithdrawIssueThreadInteraction,
   type RespondIssueThreadInteraction,
   type SubmitIssueThreadInteractionVerdicts,
+  type SubmitIssueThreadInteractionDecision,
   type LinkIssueApproval,
   type CreateIssueAttachmentMetadata,
   type IssueDocumentFormat,

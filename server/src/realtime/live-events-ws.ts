@@ -479,8 +479,19 @@ export function setupLiveEventsWebSocketServer(
       });
       if (!principalActive) return null;
       const payload = event.payload;
+      const detailsRecord =
+        payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
+          ? (payload.details as Record<string, unknown>)
+          : null;
+      const recordSourceIssueId =
+        event.type === "activity.logged" &&
+        payload.entityType === "record" &&
+        typeof detailsRecord?.sourceIssueId === "string"
+          ? detailsRecord.sourceIssueId
+          : null;
       const issueId = typeof payload.issueId === "string" ? payload.issueId
-        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId
+        : recordSourceIssueId;
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       let verifiedCompanyScopeRead = false;
@@ -587,7 +598,10 @@ export function setupLiveEventsWebSocketServer(
       // task this viewer may read also keeps what its toast needs.
       // Fork: one identity read feeds both upstream's fields and the toast label, so the
       // label uses the title upstream redacted for notifications, never the raw row.
-      const activityIdentity = event.type === "activity.logged" && issueId ? await readActivityIdentity(event) : {};
+      // Upstream: record events expose only their authorized sourceIssueId, never the task identity.
+      const activityIdentity = event.type === "activity.logged" && issueId && payload.entityType !== "record"
+        ? await readActivityIdentity(event)
+        : {};
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
         // A closed boolean derived from details, so task pickers can tell a
@@ -595,6 +609,9 @@ export function setupLiveEventsWebSocketServer(
         ...(payload.entityType === "issue"
           ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
           : {}),
+        // Expose only the authorized sourceIssueId for record events so signed-in
+        // task chat threads invalidate live without sending restricted record details.
+        ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),
         // The task read check above authorizes attribution, but not arbitrary details.
         ...activityIdentity,
         // Fork: the readable task's identifier, title and allowlisted change fields for the toast label.

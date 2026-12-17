@@ -137,7 +137,7 @@ describeEmbeddedPostgres("routine dispatch with a parent task (postgres)", () =>
   it("finishes a scheduled dispatch and creates the child task", async () => {
     const f = await seedAgentAuthoredRoutineWithParent();
     const { trigger } = await f.svc.createTrigger(f.routine.id,
-      { kind: "schedule", enabled: true, cronExpression: "0 * * * *", timezone: "UTC" }, { agentId: f.agentId });
+      { kind: "schedule", enabled: true, cronExpression: "0 * * * *", timezone: "UTC" }, { requester: null, agentId: f.agentId });
 
     await expect(f.svc.tickScheduledTriggers(trigger.nextRunAt!)).resolves.toEqual({ triggered: 1 });
 

@@ -154,6 +154,7 @@ describe("instance settings service", () => {
       enableMemoryConnectors: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
+      enableDreamdataConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableConferenceRoomChat: false,
@@ -187,6 +188,7 @@ describe("instance settings service", () => {
       enableRunnerPreviewIngress: false,
       enableWorktreeRunExecution: false,
       enableInteractiveDecisionViews: false,
+      enableCodeMode: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });
@@ -553,6 +555,14 @@ describe("instance settings service", () => {
       reason: "not_worktree_runtime",
     });
     expect(getExperimental).not.toHaveBeenCalled();
+  });
+
+  it("defaults enableCodeMode to false and preserves explicit boolean toggles", () => {
+    expect(normalizeExperimentalSettings(undefined).enableCodeMode).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableCodeMode).toBe(false);
+    expect(normalizeExperimentalSettings({ enableCodeMode: true }).enableCodeMode).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCodeMode: false }).enableCodeMode).toBe(false);
+    expect(normalizeExperimentalSettings({ unknownLegacyKey: 123 }).enableCodeMode).toBe(false);
   });
 
 });

@@ -300,6 +300,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -8140,8 +8141,12 @@ export function issueService(db: Db) {
     });
   }
 
-  async function assertAssignableUser(companyId: string, userId: string) {
-    const membership = await db
+  async function assertAssignableUser(
+    companyId: string,
+    userId: string,
+    dbOrTx: DbReader = db,
+  ) {
+    const membership = await dbOrTx
       .select({ id: companyMemberships.id })
       .from(companyMemberships)
       .where(
@@ -11536,7 +11541,7 @@ export function issueService(db: Db) {
       });
       issueData.title = resolvedTitle;
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;
@@ -11553,12 +11558,12 @@ export function issueService(db: Db) {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
       if (data.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
+        await assertAssignableAgent(dbOrTx as Db, companyId, data.assigneeAgentId, {
           kind: "work",
         });
       }
       if (data.assigneeUserId) {
-        await assertAssignableUser(companyId, data.assigneeUserId);
+        await assertAssignableUser(companyId, data.assigneeUserId, dbOrTx);
       }
       if (
         data.status === "in_progress" &&
@@ -11844,7 +11849,7 @@ export function issueService(db: Db) {
           : { type: "agent", agentId: issueData.createdByAgentId ?? issueData.assigneeAgentId, companyId });
         let workspaceIntent: TaskWorkspaceIntent | null = null;
         if (workspaceSelection && (workspaceSelectionSource === "explicit" || !inheritedWorkspaceSelection)) {
-          const projection = await executionWorkspaceService(db).validateSelection({ companyId,
+          const projection = await executionWorkspaceService(tx as unknown as Db).validateSelection({ companyId,
             actor: workspaceActor,
             selection: workspaceSelection, parentIssueId: issueData.parentId,
             taskCreation: { parentIssueId: issueData.parentId, projectId: issueData.projectId,
@@ -11935,7 +11940,7 @@ export function issueService(db: Db) {
             isolatedWorkspacesEnabled,
             existingExecutionWorkspaceSettings: executionWorkspaceSettings,
             resolveSourceWorkspaceStrategy: (input, reader) =>
-              executionWorkspaceService(db).resolveSourceWorkspaceStrategy(input, reader),
+              executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy(input, reader),
           });
           projectWorkspaceId = derived.projectWorkspaceId;
           if (derived.workspaceSelection) workspaceIntent = derived.workspaceSelection;
@@ -11945,7 +11950,7 @@ export function issueService(db: Db) {
             .innerJoin(projects, eq(projects.id, projectWorkspaces.projectId))
             .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId), await projectReadSqlCondition(tx, workspaceActor)));
           if (!readableSource) throw notFound("Workspace source is unavailable or inaccessible");
-          await executionWorkspaceService(db).resolveSourceWorkspaceStrategy({ companyId,
+          await executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy({ companyId,
             assigneeAgentId: issueData.assigneeAgentId, assigneeAdapterOverrides: issueData.assigneeAdapterOverrides,
             executionWorkspaceSettings, executionWorkspacePolicy: readableSource.executionWorkspacePolicy, sourceWorkspaceId: projectWorkspaceId,
             typedSelection: Boolean(workspaceIntent), projectId: issueData.projectId, executionPolicy: issueData.executionPolicy }, tx);
@@ -12829,7 +12834,7 @@ export function issueService(db: Db) {
         }
       }
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
@@ -12968,6 +12973,7 @@ export function issueService(db: Db) {
         await assertAssignableUser(
           existing.companyId,
           issueData.assigneeUserId,
+          dbOrTx,
         );
       }
       let nextProjectId =
@@ -12999,8 +13005,8 @@ export function issueService(db: Db) {
           ? { ...nextExecutionWorkspaceSettings }
           : null;
       }
-      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId);
-      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId);
+      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
+      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);
       if (
         isolatedWorkspacesEnabled &&
         issueData.executionWorkspaceSettings !== undefined
@@ -13157,7 +13163,7 @@ export function issueService(db: Db) {
           issueData.executionWorkspacePreference !== undefined ||
           issueData.executionWorkspaceSettings !== undefined;
         if (explicitWorkspaceFieldsChanged) {
-          Object.assign(patch, await executionWorkspaceService(db).prepareTaskWorkspaceUpdate({
+          Object.assign(patch, await executionWorkspaceService(tx as unknown as Db).prepareTaskWorkspaceUpdate({
             companyId: receiptExisting.companyId, issueId: receiptExisting.id, patch,
           }, tx));
         }
@@ -13244,7 +13250,7 @@ export function issueService(db: Db) {
         if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
           Object.assign(
             patch,
-            await executionWorkspaceService(db).reconcileProjectWorkspaceForProjectMove(
+            await executionWorkspaceService(tx as unknown as Db).reconcileProjectWorkspaceForProjectMove(
               {
                 companyId: receiptExisting.companyId,
                 task: receiptExisting,
@@ -13476,7 +13482,7 @@ export function issueService(db: Db) {
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
-          await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
+          await executionWorkspaceService(tx as unknown as Db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
           }, tx);
         }
@@ -14984,14 +14990,14 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(21);
-        const comments = await enrichIssueComments(recent.slice(0, 20));
+          .limit(conversationCommentLimit);
+        const comments = await enrichIssueComments(recentReplyWindow(recent, true));
         return {
           conversation: true as const,
           comments,
           latestCommentId: comments[0]?.id ?? null,
           oldestCommentId: comments.at(-1)?.id ?? null,
-          hasMore: recent.length > 20,
+          hasMore: recent.length > comments.length,
         };
       }
 
@@ -15008,7 +15014,7 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(7),
+          .limit(taskCommentLimit),
         db
           .select()
           .from(issueComments)
@@ -15026,7 +15032,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);
@@ -15035,7 +15041,7 @@ export function issueService(db: Db) {
         conversation: false as const,
         comments,
         latestCommentId: recent[0]?.id ?? null,
-        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+        hasMore: recent.some((comment) => !included.has(comment.id)),
       };
     },
 

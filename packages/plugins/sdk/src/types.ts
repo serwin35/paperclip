@@ -108,6 +108,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,
@@ -1282,6 +1283,20 @@ export interface PluginTelemetryClient {
 }
 
 /**
+ * Sanitized server-side telemetry event delivered to plugins subscribing via
+ * the `telemetry.events.subscribe` capability and `onTelemetryEvent` hook.
+ */
+export interface TelemetryPluginEvent {
+  event: string;
+  distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
+  properties?: Record<string, string | number | boolean | null>;
+  groups?: Record<string, string>;
+  occurredAt?: string;
+}
+
+/**
  * `ctx.companies` — read company metadata.
  *
  * Requires `companies.read` capability.
@@ -2433,3 +2448,23 @@ export interface PluginContext {
    * only when tracing is on and an active host trace context is present. */
   tracer: PluginTracer;
 }
+
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";

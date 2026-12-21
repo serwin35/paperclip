@@ -3939,10 +3939,9 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+        let skips_goal_probe = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "opencode")
+        });
         let (
             thread_id,
             provider_session_id,
@@ -3957,7 +3956,7 @@ impl CodexCommandExecutor {
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if skips_goal_probe {
                     None
                 } else {
                     Some(provider.get_goal())
@@ -8968,6 +8967,45 @@ done
         assert_eq!(
             event.payload["semantic_tool"]["content"]["digest"],
             semantic_value_digest(transmitted)
+        );
+    }
+
+    #[test]
+    fn semantic_input_event_rejects_depth_over_canonical_limit_and_accepts_large_batch() {
+        let identity = ProviderEventIdentity {
+            runner_instance_id: "runner-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            normalized_session_id: "session-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            item_id: "item-1".to_owned(),
+        };
+        let mut nested = json!({});
+        for _ in 0..65 {
+            nested = json!({ "child": nested });
+        }
+        let deep_call = PendingToolCall {
+            call_id: "call-deep".to_owned(),
+            operation_id: "run_paperclip_script".to_owned(),
+            input: nested,
+        };
+        assert!(semantic_input_event(&identity, &deep_call).is_err());
+
+        let rows: Vec<Value> = (0..1_500)
+            .map(|index| json!([format!("issue-{index}"), index, true, null, "done"]))
+            .collect();
+        let batch_call = PendingToolCall {
+            call_id: "call-batch".to_owned(),
+            operation_id: "run_paperclip_script".to_owned(),
+            input: json!({
+                "args": { "rows": rows },
+                "code": "return args.rows.length;",
+                "readOnly": true,
+            }),
+        };
+        let event = semantic_input_event(&identity, &batch_call).unwrap();
+        assert_eq!(
+            event.payload["semantic_tool"]["content"]["digest"],
+            json!(semantic_value_digest(&batch_call.input))
         );
     }
 

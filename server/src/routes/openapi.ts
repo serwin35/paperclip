@@ -1542,6 +1542,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -4463,6 +4464,38 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/agents/{id}/prewarm",
+  tags: ["agents"],
+  summary: "Pre-warm an agent runtime snapshot and reusable plugin environment",
+  description:
+    "Asynchronously warms the caller's agent-scoped runtime snapshot and wakes or probes a retained reusable plugin environment lease before the first turn is submitted. Strictly read-only with respect to issues, runs, billing, and live AI credentials.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(
+      z
+        .object({
+          source: z.enum(["composer", "onboarding"]).optional(),
+          previousAgentId: z.string().uuid().optional(),
+          projectId: z.string().uuid().nullable().optional(),
+          mentionedSkillKeys: z
+            .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
+            .max(20)
+            .optional(),
+        })
+        .strict(),
+    ),
+  },
+  responses: {
+    202: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/agents/{id}/wakeup",
   tags: ["agents"],
   summary: "Wake up an agent",
@@ -7008,7 +7041,7 @@ registry.registerPath({
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
-      sort: z.enum(["activity", "decide"]).optional(),
+      sort: z.enum(["activity", "decide", "priority"]).optional(),
       cursor: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }),
@@ -7047,6 +7080,21 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/reset",
+  tags: ["inbox"],
+  summary: "Reset learned /decisions prioritization profile and cached scores",
+  description:
+    "Requires a board user with company access. Clears the requesting user's learned /decisions priority profile and deletes their cached personalized attention scores for this company.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -14433,6 +14481,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/grok-binding", tags: ["agents"],
   summary: "Disconnect the Grok agent and fence its work sessions",
+  query: z.object({ expectedBindingId: z.uuid().optional() }),
   responses: { 204: { description: "Grok agent authority revoked; remote execution is unconfirmed" },
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

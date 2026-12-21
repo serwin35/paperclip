@@ -51,11 +51,12 @@ describe("classifyAdapterFailureForRecovery", () => {
     expect(classifyContinuationFailure(run as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
   });
 
-  it.each(["kimi_auth_required", "acpx_auth_required", "gemini_auth_required"])("preserves recovery when %s did not produce an inline repair card", (errorCode) => {
+  // Upstream #24674: an unauthenticated run is not retried even when no inline repair card was produced.
+  it.each(["kimi_auth_required", "acpx_auth_required", "gemini_auth_required"])("does not retry %s that did not produce an inline repair card", (errorCode) => {
     const classification = classifyRunLiveness({ runStatus: "failed", issue: null, errorCode, authenticationRepairRequested: false });
     const run = { errorCode, ...classification };
     expect(isAiAuthenticationBlocked(run)).toBe(false);
-    expect(classifyContinuationFailure(run as never).kind).toBe("default");
+    expect(classifyContinuationFailure(run as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
   });
 
   it.each([

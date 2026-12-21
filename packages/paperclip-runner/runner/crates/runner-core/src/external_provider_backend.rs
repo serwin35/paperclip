@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::durable::{
-    create_private_temporary_file, open_private_regular_file, verify_private_directory, Command,
-    CommandExecution, CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority,
-    PolledEvent,
+    create_private_temporary_file, open_private_regular_file, validate_external_assignment_payload,
+    validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
+    CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::provider_bridge::{
     semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
@@ -369,6 +369,31 @@ impl State {
         Ok(())
     }
 
+    fn push_agent_message(
+        &mut self,
+        id: &str,
+        text: &Value,
+        final_answer: bool,
+    ) -> Result<(), DurableRunnerError> {
+        let phase = if final_answer {
+            "final_answer"
+        } else {
+            "commentary"
+        };
+        // Core selects the final chat reply by kind and channel. Emit one
+        // canonical item for new Grok messages, preserving prior event receipts.
+        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+            json!({
+                "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
+                "status": "completed", "channel": if final_answer { "final" } else { "progress" },
+                "providerPhase": phase, "text": text,
+            })
+        } else {
+            json!({"provider":self.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":phase}})
+        };
+        self.push("item.completed", payload)
+    }
+
     fn binding(&self) -> Value {
         json!({"companyId":self.descriptor.company_id,"agentId":self.descriptor.agent_id,
             "bindingId":self.descriptor.binding_id,"bindingGeneration":self.descriptor.binding_generation,
@@ -600,15 +625,17 @@ impl ExternalCommandExecutor {
                         "external completion requires ingested runtime input",
                     ));
                 }
+                let safe_args = validate_semantic_tool_input(tool, &args)
+                    .map_err(|error| invalid(error.to_string()))?;
                 state
                     .tools
-                    .begin_call(id.clone(), tool.to_owned(), args.clone())
+                    .begin_call(id.clone(), tool.to_owned(), safe_args.clone())
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("semantic_tool.input", json!({"semantic_tool":{
                     "schema":"paperclip.prp.semantic_tool.v1","schemaVersion":1,"phase":"input",
                     "operationId":tool,"callId":id,"idempotencyKey":id,
                     "correlation":{"runId":state.run_id,"normalizedSessionId":state.session_id,"turnId":state.turn_id,"itemId":self.config.item_id},
-                    "content":{"digest":semantic_value_digest(&args),"redactionDisposition":"digest_only","references":[]},"input":args}}))?;
+                    "content":{"digest":semantic_value_digest(&safe_args),"redactionDisposition":"digest_only","references":[]},"input":safe_args}}))?;
                 // ACK releases the command lane. semantic_tool.result settles this operation later.
                 return Ok(json!({"status":"pending","requestId":id}));
             }
@@ -683,11 +710,11 @@ impl ExternalCommandExecutor {
                 if state.lifecycle != "running" {
                     return Err(invalid("Dot turn is not running"));
                 }
-                let text = op.input["text"]
+                op.input["text"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 12000)
                     .ok_or_else(|| invalid("Dot progress must be bounded text"))?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":text,"phase":"commentary"}}))?;
+                state.push_agent_message(&id, &op.input["text"], false)?;
                 json!({"status":"completed"})
             }
             "finish" => {
@@ -713,7 +740,7 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push("item.completed", json!({"provider":state.descriptor.kind,"item":{"id":id,"type":"agentMessage","text":result["summary"],"phase":"final_answer"}}))?;
+                state.push_agent_message(&id, &result["summary"], true)?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
@@ -901,13 +928,15 @@ impl ExternalCommandExecutor {
                 if s.lifecycle != "open" {
                     return Err(invalid("Dot cannot start another active assignment"));
                 }
+                let assignment = json!({"binding":s.binding(),"text":text,
+                    "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
+                    "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
+                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()});
+                validate_external_assignment_payload(&assignment, self.config.max_frame_bytes)?;
                 s.tools.prepare_turn().map_err(|e| invalid(e.to_string()))?;
                 s.lifecycle = "offered".to_owned();
                 s.text = Some(text.to_owned());
-                s.push("external_provider.dispatch_requested", json!({"binding":s.binding(),"text":text,
-                    "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
-                    "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
-                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()}))?;
+                s.push("external_provider.dispatch_requested", assignment)?;
                 Ok(json!({"status":"offered","providerTurnId":s.turn_id}))
             }
             "session.snapshot" => {
@@ -1115,6 +1144,11 @@ mod tests {
         path: &std::path::Path,
         codec: ExternalProviderCodec,
     ) -> ExternalCommandExecutor {
+        let mut executor = open_codec(path, codec);
+        call(&mut executor, "turn.start", json!({"text":"Save a report"}));
+        executor
+    }
+    fn open_codec(path: &std::path::Path, codec: ExternalProviderCodec) -> ExternalCommandExecutor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1146,9 +1180,43 @@ mod tests {
             "completionContract":{"revision":"contract-1","criterionIds":["criterion-1"]},"authorizedTools":catalog}),
         );
         call(&mut executor, "session.open", json!({}));
-        call(&mut executor, "turn.start", json!({"text":"Save a report"}));
         executor
     }
+
+    #[test]
+    fn oversized_assignment_leaves_the_provider_open_without_a_mailbox_offer() {
+        let temp = TestDirectory::new();
+        let mut executor = open_codec(&temp.0, ExternalProviderCodec::Dot);
+        executor.config.max_frame_bytes = 65_536;
+        executor.state.as_mut().unwrap().descriptor.instructions = "I".repeat(20_000);
+        executor.save().unwrap();
+
+        let rejected = executor
+            .execute(&command("turn.start", json!({"text": "X".repeat(20_000)})))
+            .unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("secure transport frame limit"));
+        executor.restore().unwrap();
+        assert_eq!(executor.state.as_ref().unwrap().lifecycle, "open");
+        assert!(!executor
+            .poll_events()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "external_provider.dispatch_requested"));
+
+        call(
+            &mut executor,
+            "turn.start",
+            json!({"text": "A short request"}),
+        );
+        assert!(executor
+            .poll_events()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "external_provider.dispatch_requested"));
+    }
+
     fn accept(executor: &mut DotCommandExecutor) {
         call(
             executor,
@@ -1181,6 +1249,16 @@ mod tests {
             call(&mut recovered, "external_provider.operation", progress),
             result
         );
+        let messages: Vec<_> = recovered
+            .poll_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "item.completed")
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload["kind"], "agentMessage");
+        assert_eq!(messages[0].payload["channel"], "progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic Grok progress");
         let snapshot = call(&mut recovered, "session.snapshot", json!({}));
         assert_eq!(snapshot["provider"], "grok_bot");
         assert_eq!(snapshot["driver"], "grok_bot_mcp");
@@ -1958,5 +2036,37 @@ mod tests {
         assert!(muse
             .execute(&command("session.snapshot", json!({})))
             .is_err());
+    }
+    #[test]
+    fn external_tool_call_rejects_over_bounds_input_before_recording_pending_call() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared(dir.path());
+        accept(&mut executor);
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+        assert!(executor
+            .execute(&command(
+                "external_provider.operation",
+                operation(
+                    "write-1",
+                    "tool",
+                    json!({ "name": "save_report", "arguments": depth_65 }),
+                ),
+            ))
+            .is_err());
+        assert_eq!(
+            call(
+                &mut executor,
+                "external_provider.operation",
+                operation(
+                    "write-1",
+                    "tool",
+                    json!({ "name": "save_report", "arguments": { "text": "ok" } }),
+                ),
+            )["status"],
+            "pending"
+        );
     }
 }

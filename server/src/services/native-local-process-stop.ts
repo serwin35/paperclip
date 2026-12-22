@@ -77,8 +77,10 @@ export async function recordNativeLocalProcessStop(db: Db, run: Pick<typeof hear
   return true;
 }
 
-async function appendLocalProcessStop(db: Db, run: { id: string; companyId: string; agentId: string;
-  processPid: number | null; processGroupId: number | null; processStartedAt: string | null }) {
+/** Records a stop the caller already proved. `basis` names a proof other than
+ * an observed absent PID. */
+export async function appendLocalProcessStop(db: Db, run: { id: string; companyId: string; agentId: string;
+  processPid: number | null; processGroupId: number | null; processStartedAt: string | null }, basis?: "kernel_restarted") {
   await notifyDeliveryWork(db, DELIVERY_QUEUES.executionReplacement,
     JSON.stringify({ companyId: run.companyId, runId: run.id }));
   await appendHeartbeatRunEvent(db, {
@@ -89,7 +91,8 @@ async function appendLocalProcessStop(db: Db, run: { id: string; companyId: stri
     stream: "system",
     level: "info",
     message: "Recovery verified the local process stopped before clearing its identity.",
-    payload: { processPid: run.processPid, processGroupId: run.processGroupId, processStartedAt: run.processStartedAt },
+    payload: { processPid: run.processPid, processGroupId: run.processGroupId, processStartedAt: run.processStartedAt,
+      ...(basis ? { basis } : {}) },
   });
   await notifyInstructionCopyStopEvidence(db, { companyId: run.companyId, runId: run.id });
 }

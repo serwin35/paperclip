@@ -371,6 +371,11 @@ process groups in the old kernel have stopped. A local child inherits this
 proof only when its recorded process-space hash matches its controller's hash.
 The existing recovery path then applies its normal task eligibility, Stop,
 budget, admission and bounded continuation checks. No new retry lane is added.
+A native run held because its retained local runner did not authenticate
+(`native_ownership_unverified_hold`) also ends on this proof, and on no other: a
+dead PID in the same kernel leaves the hold in place. The runner and the last
+controller must share one earlier process space, and runs with a remote
+workspace or environment are never released this way.
 Previous-release stamps keep their exact hash and existing same-boot behavior.
 They do not gain cross-boot proof retrospectively. Native coordinator records
 without the additional JSON evidence retain their existing recovery behavior.

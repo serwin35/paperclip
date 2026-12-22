@@ -101,6 +101,70 @@ describe("persisted Git workspace source", () => {
     });
   });
 
+  const sameRepositorySpellings = [
+    ["https://example.invalid/owner/original", "https://example.invalid/owner/original.git"],
+    ["https://example.invalid/owner/original.git", "https://example.invalid/owner/original"],
+    ["https://example.invalid/owner/original/", "https://example.invalid/owner/original.git"],
+    ["https://example.invalid/owner/original", "https://example.invalid/owner/original.git/"],
+  ];
+
+  it.each(sameRepositorySpellings)("accepts a saved %s for the origin %s in an existing worktree", async (repoUrl, origin) => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl } })).toBe(original);
+  });
+
+  it.each(sameRepositorySpellings)("accepts a saved %s for the origin %s when the worktree is missing", async (repoUrl, origin) => {
+    const { original, worktree, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl } })).toBe(original);
+  });
+
+  it.each(sameRepositorySpellings)("accepts a saved %s for the origin %s of a materialized source", async (repoUrl, origin) => {
+    const { root, original, input } = await fixture();
+    const restored = path.join(root, "restored-source");
+    const missingWorktree = path.join(root, "missing-worktree");
+    const materializeOriginalRepository = vi.fn(async () => {
+      await exec("git", ["clone", original, restored]);
+      await exec("git", ["-C", restored, "remote", "set-url", "origin", origin]);
+      return restored;
+    });
+    expect(await resolvePersistedGitWorkspaceSource({ ...input,
+      workspace: { ...input.workspace, repoUrl, cwd: missingWorktree, providerRef: missingWorktree },
+      candidateBaseCwds: [restored], materializeOriginalRepository,
+    })).toBe(restored);
+    expect(materializeOriginalRepository).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["repository", "https://example.invalid/owner/other.git"],
+    ["repository with the same prefix", "https://example.invalid/owner/original-fork.git"],
+    ["owner", "https://example.invalid/other/original.git"],
+    ["host", "https://other.invalid/owner/original.git"],
+  ])("rejects another %s whether or not the worktree exists", async (_part, origin) => {
+    const { original, worktree, input } = await fixture();
+    const workspace = { ...input.workspace, repoUrl: "https://example.invalid/owner/original" };
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace })).rejects.toMatchObject({ resultJson: {
+      workspaceValidation: { reasonCode: "source_repository_mismatch" },
+    } });
+    await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+    const materializeOriginalRepository = vi.fn(async () => original);
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace, materializeOriginalRepository })).rejects.toMatchObject({
+      resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } },
+    });
+    expect(materializeOriginalRepository).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects two origin URLs even when both spell the saved repository", async () => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "config", "--add", "remote.origin.url", "https://example.invalid/original"]);
+    await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+      reasonCode: "source_repository_mismatch",
+    } } });
+  });
+
   it("rejects multiple origin URLs even if the last one matches the saved repository", async () => {
     const { original, input } = await fixture();
     await exec("git", ["-C", original, "remote", "set-url", "origin", "https://example.invalid/other.git"]);

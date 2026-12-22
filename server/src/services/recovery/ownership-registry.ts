@@ -36,6 +36,7 @@ import {
   requestNativeAcceptedResultLeaseOperatorAction,
   settleNativeAcceptedResultLease, classifyNativeAcceptedResultLeaseOwners,
 } from "../native-runtime/native-accepted-result-lease-settlement.js";
+import { classifyNativeOwnershipHoldOwners, settleNativeOwnershipHold } from "../native-runtime/native-ownership-hold-settlement.js";
 import { settleClaimedWakeRequest } from "./wake-request-claimed-settlement.js";
 import { settleAbandonedRemoteSnapshotSave, settleAbandonedWorkspaceCommandOperation, settleAbandonedWorkspaceFinalizeAttempt } from "./workspace-finalize-attempt-settlement.js";
 import { preparationOnlyWriterCondition, settlePreparationOnlyRemoteWorkspaceEpoch } from "./remote-workspace-unsaved-files-settlement.js";
@@ -773,6 +774,12 @@ const acceptedNativeResultLease = nrfKind("native_accepted_result_lease", "Accep
     isNotNull(nativeRunFinalizations.leaseOwner), notFinalizerOrCleanup,
     sql`${nativeRunFinalizations.leaseExpiresAt} > now()`));
 
+const nativeOwnershipUnverifiedHold = runKind("native_ownership_unverified_hold", "Ownership-unverified hold", "ownership",
+  and(eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "running"), or(
+    and(eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE), eq(heartbeatRuns.nativePhase, "terminal_failure")),
+    eq(heartbeatRuns.errorCode, NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT))),
+  () => ({ kind: "none" }), [1, 2, 7]);
+
 export const OWNABLE_KINDS: readonly OwnableKind[] = [
   // Native runtime and Runner
   withNativeRestartRecheck(nrfKind("native_executor_claim", "Executor execution claim (fresh run)", "ownership",
@@ -823,11 +830,16 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     settle: (db, record, context) => settleNativeTokenLease("native_cleanup_lease", db, record, context),
 
   }, nrfVersionLock),
-  runKind("native_ownership_unverified_hold", "Ownership-unverified hold", "ownership",
-    and(eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "running"), or(
-      and(eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE), eq(heartbeatRuns.nativePhase, "terminal_failure")),
-      eq(heartbeatRuns.errorCode, NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT))),
-    () => ({ kind: "none" }), [1, 2, 7]),
+  // Only a restarted kernel names and ends an owner here; every other hold
+  // stays ownerless until an operator resolves it.
+  {
+    ...nativeOwnershipUnverifiedHold,
+    listInProgress: async (db, limit, offset) => {
+      const listed = await nativeOwnershipUnverifiedHold.listInProgress!(db, limit, offset);
+      return { ...listed, records: await classifyNativeOwnershipHoldOwners(db, listed.records) };
+    },
+    settle: settleNativeOwnershipHold,
+  },
   {
     id: "native_startup_context", title: "Native startup context", obligation: "ownership", storage: "database",
     settle: null, invariantChecks: [1, 2],

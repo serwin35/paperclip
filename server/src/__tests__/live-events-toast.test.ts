@@ -128,7 +128,8 @@ describe("authenticated activity notifications", () => {
         expect(event.payload).toMatchObject({ entityId: "visible", actorType, issueIdentifier: null });
         if (actorType === "agent") expect(event.payload.actorName).toBe("Coder");
         if (actorType === "user") expect(event.payload.actorName).toBe("Alex Example");
-        if (deploymentMode === "authenticated") expect(event.payload).not.toHaveProperty("details");
+        // Fork: signed-in sockets keep allowlisted change fields, here none.
+        if (deploymentMode === "authenticated") expect(event.payload.details).toEqual({});
         // Routine updates are not task identity changes.
         expect(event.payload.taskIdentityChanged).toBe(false);
       }
@@ -172,7 +173,10 @@ describe("authenticated activity notifications", () => {
         commentId: "comment-1", bodySnippet: "Ready for review", status: "done", statusFrom: "in_progress", descriptionChanged: true,
       } });
       if (deploymentMode === "authenticated") {
-        expect(messages[1].payload).not.toHaveProperty("details");
+        // Fork: signed-in sockets keep the task label and allowlisted change fields.
+        expect(messages[1].payload.details).toEqual({
+          commentId: "comment-1", identifier: "PAP-1234", issueTitle: "Fix task notifications",
+        });
         expect(JSON.stringify(messages)).not.toMatch(/private token|private old|private new|Spoofed|Hidden comment/);
       }
     } finally {
@@ -365,12 +369,14 @@ describe("authenticated activity notifications", () => {
       await first;
       expect(messages).toHaveLength(1);
       expect(messages[0].payload).toMatchObject({ action: "issue.created", entityType: "issue", entityId: "visible", issueIdentifier: "PAP-1234", issueTitle: "Fix task notifications", notificationDetails: {}, actorType: "user", actorId: "viewer", actorName: "Alex Example", actorImage: "/alex.png" });
-      if (deploymentMode === "authenticated") expect(messages[0].payload).not.toHaveProperty("details");
+      // Fork: signed-in sockets keep the task label, never the private details.
+      const taskLabel = { identifier: "PAP-1234", issueTitle: "Fix task notifications" };
+      if (deploymentMode === "authenticated") expect(messages[0].payload.details).toEqual(taskLabel);
       const second = once(socket, "message");
       activity("visible", "agent");
       await second;
       expect(messages[1].payload).toMatchObject({ issueIdentifier: "PAP-1234", actorName: "Coder", actorType: "agent", actorId: "agent", actorAppearance: { paletteId: "bubblegum-sky" } });
-      if (deploymentMode === "authenticated") expect(messages[1].payload).not.toHaveProperty("details");
+      if (deploymentMode === "authenticated") expect(messages[1].payload.details).toEqual(taskLabel);
       expect(messages[0].payload.taskIdentityChanged).toBe(true);
       const third = once(socket, "message");
       publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {

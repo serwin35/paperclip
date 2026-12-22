@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, issueComments, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -106,6 +106,39 @@ describeEmbeddedPostgres("live activity events on a readable task", () => {
     } finally {
       await ownerSocket.close();
       await outsiderSocket.close();
+    }
+  });
+
+  it("attributes a fast response to its agent and names the task on activity that shows no toast", async () => {
+    const prefix = `T${randomUUID().slice(0, 5).toUpperCase()}`;
+    const [company] = await db.insert(companies).values({ name: randomUUID(), issuePrefix: prefix }).returning();
+    const owner = randomUUID();
+    await db.insert(authUsers).values({ id: owner, name: owner, email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: owner, status: "active", membershipRole: "operator" });
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Coder", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    const [task] = await db.insert(issues).values({
+      companyId: company.id, title: "Ship the release", responsibleUserId: owner, issueNumber: 7, identifier: `${prefix}-7`,
+    }).returning();
+    const [comment] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: task.id, authorAgentId: agent.id, body: "On it.", origin: "fast_response",
+    }).returning();
+    const { publishLiveEvent } = await import("../services/live-events.js");
+
+    const ownerSocket = await openSocket(company.id, owner);
+    try {
+      const system = { entityType: "issue", entityId: task.id, issueId: task.id, actorType: "system" };
+      publishLiveEvent({ companyId: company.id, type: "activity.logged", payload: {
+        ...system, actorId: "paperclip-fast-response", action: "issue.comment_added", details: { commentId: comment.id },
+      } });
+      publishLiveEvent({ companyId: company.id, type: "activity.logged", payload: {
+        ...system, actorId: "system", action: "issue.document_updated", details: { key: "plan", title: "DOCUMENT_TITLE_CANARY" },
+      } });
+
+      await expect.poll(() => ownerSocket.messages.length).toBe(2);
+      expect(ownerSocket.messages[0].payload).toMatchObject({ actorType: "agent", actorId: agent.id, actorName: "Coder" });
+      expect(ownerSocket.messages[1].payload.details).toEqual({ identifier: `${prefix}-7`, key: "plan" });
+    } finally {
+      await ownerSocket.close();
     }
   });
 

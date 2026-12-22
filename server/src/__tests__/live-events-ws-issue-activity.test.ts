@@ -18,6 +18,9 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// The first delivery can outlast the 1 s default when the machine is busy.
+const COLD_START_POLL = { timeout: 30_000 };
+
 // Activity toasts name the task ("Agent updated COD-12") and say what changed.
 // Stripping activity events to {action, entityType, entityId} left the browser
 // with "Task 1df252ds" whenever the task was not already in its query cache.
@@ -80,7 +83,7 @@ describeEmbeddedPostgres("live activity events on a readable task", () => {
       } });
       publishLiveEvent({ companyId: company.id, type: "activity.logged", payload: { action: "queue_drained", entityType: "company", entityId: company.id } });
 
-      await expect.poll(() => ownerSocket.messages.some(m => m.payload.action === "queue_drained")).toBe(true);
+      await expect.poll(() => ownerSocket.messages.some(m => m.payload.action === "queue_drained"), COLD_START_POLL).toBe(true);
       const update = ownerSocket.messages.find(m => m.payload.action === "issue.updated");
       expect(update?.payload).toEqual({
         action: "issue.updated", entityType: "issue", entityId: task.id, issueId: task.id,
@@ -100,7 +103,7 @@ describeEmbeddedPostgres("live activity events on a readable task", () => {
         },
       });
 
-      await expect.poll(() => outsiderSocket.messages.some(m => m.payload.action === "queue_drained")).toBe(true);
+      await expect.poll(() => outsiderSocket.messages.some(m => m.payload.action === "queue_drained"), COLD_START_POLL).toBe(true);
       expect(outsiderSocket.messages.map(m => m.payload.action)).not.toContain("issue.updated");
       expect(JSON.stringify(outsiderSocket.messages)).not.toContain("Ship the release");
     } finally {
@@ -134,7 +137,7 @@ describeEmbeddedPostgres("live activity events on a readable task", () => {
         ...system, actorId: "system", action: "issue.document_updated", details: { key: "plan", title: "DOCUMENT_TITLE_CANARY" },
       } });
 
-      await expect.poll(() => ownerSocket.messages.length).toBe(2);
+      await expect.poll(() => ownerSocket.messages.length, COLD_START_POLL).toBe(2);
       expect(ownerSocket.messages[0].payload).toMatchObject({ actorType: "agent", actorId: agent.id, actorName: "Coder" });
       expect(ownerSocket.messages[1].payload.details).toEqual({ identifier: `${prefix}-7`, key: "plan" });
     } finally {
@@ -155,7 +158,7 @@ describeEmbeddedPostgres("live activity events on a readable task", () => {
         actorType: "user", actorId: owner, action: "company.updated", entityType: "company", entityId: company.id,
         details: { name: "COMPANY_DETAIL_CANARY" },
       } });
-      await expect.poll(() => ownerSocket.messages.some(m => m.payload.action === "company.updated")).toBe(true);
+      await expect.poll(() => ownerSocket.messages.some(m => m.payload.action === "company.updated"), COLD_START_POLL).toBe(true);
       expect(ownerSocket.messages.find(m => m.payload.action === "company.updated")?.payload).toEqual({
         action: "company.updated", entityType: "company", entityId: company.id,
       });

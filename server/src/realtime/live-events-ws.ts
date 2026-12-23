@@ -74,13 +74,6 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 import { authorizationService, readInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 
-interface ReadableIssue {
-  id: string;
-  identifier: string | null;
-  /** Already passed upstream's notification redaction; null when it was withheld. */
-  title: string | null;
-}
-
 // Scalar change fields an issue toast and its query invalidation read. Other
 // details (descriptions, comment bodies, referenced tasks) stay behind HTTP reads.
 const ISSUE_ACTIVITY_DETAIL_KEYS = [
@@ -92,24 +85,29 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
 function isScalar(value: unknown) {
   return value === null || typeof value === "string" || typeof value === "boolean";
 }
 
 // Without these the browser names the task "Task 1df252ds" whenever it is not
 // in its query cache. The identifier and title come from the task row the
-// viewer was just authorized to read, never from the event details.
-function issueActivityToastFields(payload: Record<string, unknown>, issue: ReadableIssue) {
+// viewer was just authorized to read, never from the event details. The title
+// already passed upstream's notification redaction; null when it was withheld.
+function issueActivityVisibleDetails(payload: Record<string, unknown>, identifier: string | null, title: string | null) {
   const details = asRecord(payload.details) ?? {};
-  const visible: Record<string, unknown> = issue.title ? { issueTitle: issue.title } : {};
-  if (issue.identifier) visible.identifier = issue.identifier;
-  if (typeof details.title === "string" && issue.title) visible.title = issue.title;
+  const visible: Record<string, unknown> = title ? { issueTitle: title } : {};
+  if (identifier) visible.identifier = identifier;
+  if (typeof details.title === "string" && title) visible.title = title;
   for (const key of ISSUE_ACTIVITY_DETAIL_KEYS) {
     if (isScalar(details[key])) visible[key] = details[key];
   }
   const previousStatus = asRecord(details._previous)?.status;
   if (typeof previousStatus === "string") visible._previous = { status: previousStatus };
-  return { issueId: issue.id, actorType: payload.actorType, actorId: payload.actorId, details: visible };
+  return visible;
 }
 
 const LIVE_EVENT_RUN_BINDING_CACHE_MAX = 2_048;
@@ -675,14 +673,6 @@ export function setupLiveEventsWebSocketServer(
           : event;
       }
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
-      // Fork: the toast label of activity on a task, read only after the batched
-      // check above let this viewer read that task.
-      let readableIssue: ReadableIssue | null = null;
-      if (event.type === "activity.logged" && issueId && payload.entityType === "issue" && payload.entityId === issueId) {
-        const [issue] = await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues)
-          .where(and(eq(issues.id, issueId), eq(issues.companyId, event.companyId))).limit(1);
-        readableIssue = issue ?? null;
-      }
       // Company-wide invalidations carry no task-derived content. Authorized
       // clients obtain details through viewer-filtered HTTP reads. Activity on a
       // task this viewer may read also keeps what its toast needs.
@@ -692,6 +682,23 @@ export function setupLiveEventsWebSocketServer(
       const activityIdentity = event.type === "activity.logged" && issueId && payload.entityType !== "record"
         ? await readActivityIdentity(event)
         : {};
+      // Fork: allowlisted change fields of a task the check above let this viewer read.
+      // Upstream reads the identity of toast actions only; the rest need the identifier
+      // to invalidate queries keyed by it. A failed read must not drop the event.
+      let issueActivityFields: { issueId: string; details: Record<string, unknown> } | null = null;
+      if (event.type === "activity.logged" && issueId && payload.entityType === "issue" && payload.entityId === issueId) {
+        const identifier = "issueIdentifier" in activityIdentity
+          ? asString(activityIdentity.issueIdentifier)
+          : await sharedDeliveryRead(reads, `issue-identifier:${issueId}`, async () => (await db
+            .select({ identifier: issues.identifier }).from(issues)
+            .where(and(eq(issues.id, issueId), eq(issues.companyId, event.companyId))).limit(1))[0]?.identifier ?? null)
+            .catch((err: unknown) => {
+              logger.warn({ err, companyId: event.companyId, issueId }, "task activity identifier lookup failed");
+              return null;
+            });
+        const title = "issueTitle" in activityIdentity ? asString(activityIdentity.issueTitle) : null;
+        issueActivityFields = { issueId, details: issueActivityVisibleDetails(payload, identifier, title) };
+      }
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
         // A closed boolean derived from details, so task pickers can tell a
@@ -704,11 +711,7 @@ export function setupLiveEventsWebSocketServer(
         ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),
         // The task read check above authorizes attribution, but not arbitrary details.
         ...activityIdentity,
-        // Fork: the readable task's identifier, title and allowlisted change fields for the toast label.
-        ...(readableIssue ? issueActivityToastFields(payload, {
-          ...readableIssue,
-          title: "issueTitle" in activityIdentity && typeof activityIdentity.issueTitle === "string" ? activityIdentity.issueTitle : null,
-        }) : {}),
+        ...(issueActivityFields ?? {}),
         ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
       } };
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
@@ -716,6 +719,17 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
       // Only the id: reading the checklist itself goes through the board-only API.
       if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free provider budget notification; clients refetch their
+      // authorized AI connections/catalog state instead of trusting WS payloads.
+      if (event.type === "ai_provider.budget_exhausted") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.pluginKey === "string" ? { pluginKey: payload.pluginKey } : {}),
+            ...(typeof payload.agentId === "string" ? { agentId: payload.agentId } : {}),
+          },
+        };
+      }
       // Safe, content-free gate status notification (no private issue titles/ids);
       // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
       if (event.type === "cloud_trial.status.updated") {

@@ -1819,6 +1819,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,
@@ -3214,6 +3215,7 @@ export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
 export * from "./validators/agent-commentary.js";
 export * from "./github-skill-repository.js";
+export * from "./repository-identity.js";
 export * from "./public-mcp.js";
 export * from "./mcp-setup.js";
 
@@ -3338,3 +3340,4 @@ export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
+export * from "./microsoft-foundry.js";

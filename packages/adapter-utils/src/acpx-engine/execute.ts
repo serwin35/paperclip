@@ -56,6 +56,7 @@ import type { DuplexLossReason } from "../duplex-observability.js";
 import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "../bridge-transport-contract.js";
 import {
   classifyToolDefinitionFailure,
+  declaredSecretEnvKeys,
   formatTerminalSessionFailure,
   sanitizeTerminalSessionFailure,
   typedSessionFailureClientCapabilities,
@@ -3896,7 +3897,8 @@ async function emitAcpxFailure(input: {
     ? sanitizeTerminalSessionFailure({
       category: "unknown",
       title: rawMessage.includes(detail) ? rawMessage : `${rawMessage}\n${detail}`,
-    }, prepared.env, ctx.authToken, parseObject(ctx.config.env)).title ?? "ACP request failed."
+    }, prepared.env, ctx.authToken, parseObject(ctx.config.env), declaredSecretEnvKeys(ctx.context.paperclipSecrets))
+      .title ?? "ACP request failed."
     : rawMessage);
   const classified = classifyError(err, phase);
   if (typeof requestError.code === "number" && Number.isSafeInteger(requestError.code)) {
@@ -5370,6 +5372,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
           terminalSessionFailure = sanitizeTerminalSessionFailure(
             failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
+            declaredSecretEnvKeys(ctx.context.paperclipSecrets),
           );
         };
         const turn = runtime.startTurn({

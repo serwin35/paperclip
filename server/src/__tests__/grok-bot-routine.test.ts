@@ -25,6 +25,7 @@ import { remoteTerminationReceipt } from "../services/remote-execution-terminati
 import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
 import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -70,19 +71,40 @@ async function admittedWork(f: Awaited<ReturnType<typeof fixture>>, status: "off
   return { run: run!, task: task!, work: work! };
 }
 
-async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof dotRunnerAssignments.$inferSelect) {
+async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof dotRunnerAssignments.$inferSelect, issueId?: string) {
   const requestId = randomUUID();
   await db.insert(dotRunnerOperations).values({ companyId: f.company.id, assignmentId: work.id, requestId,
     digest: "accept", command: { action: "accept" }, status: "admitted" });
   const binding = { companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
     bindingGeneration: 1, runId: work.runId, normalizedSessionId: work.normalizedSessionId,
     turnId: work.turnId, assignmentRevision: work.revision };
-  const port = dotRunnerBroker(db).port({ binding, provider: { binding: { ...binding,
+  const port = dotRunnerBroker(db).port({ binding: { ...binding, issueId }, provider: { binding: { ...binding,
     acceptByUnixMs: work.acceptBy.getTime(), expiresAtUnixMs: work.expiresAt.getTime() } } });
   return () => port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "accepted" } } });
 }
 
 describe("durable Grok routine qualification", () => {
+  it("refreshes task chat once an acceptance receipt commits", async () => {
+    const f = await fixture();
+    const { task, work } = await admittedWork(f, "offered");
+    const accept = await acceptance(f, work, task.id);
+    const updates: Array<Promise<typeof dotRunnerAssignments.$inferSelect | undefined>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, (event) => {
+      if (event.type !== "heartbeat.run.progress" || event.payload.executionProjectionChanged !== true) return;
+      expect(event.payload).toMatchObject({ issueId: task.id, runId: work.runId, agentId: work.agentId });
+      updates.push(db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, work.id))
+        .then(([assignment]) => assignment));
+    });
+    try {
+      await accept();
+      await accept();
+      expect(await Promise.all(updates)).toEqual([expect.objectContaining({ status: "accepted", acceptedAt: expect.any(Date) })]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+
   it.each(["revoked", "missing"] as const)("reports a %s grant as disconnected and requires the exact binding for cleanup", async state => {
     const f = await fixture();
     const verified = await verification(f);
@@ -192,21 +214,38 @@ describe("durable Grok routine qualification", () => {
     expect(names).toContain("paperclip_grok_ack_wake");
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
-    const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: acknowledgement(row) });
+    const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: { ...acknowledgement(row), includeAssignment: true } });
     expect(reply.status).toBe(200);
     expect(reply.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged" } });
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignmentId");
+    expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignment");
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
 
     const { work } = await admittedWork(f, "offered");
     const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
-    const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: {
-      correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration,
-    } });
+    const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
     expect(offered.status).toBe(200);
     expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });
+    expect(offered.body.result.structuredContent.result).not.toHaveProperty("assignment");
+
+    const pickup = async () => (await invoke("tools/call", {
+      name: "paperclip_grok_ack_wake", arguments: { ...ack, includeAssignment: true },
+    })).body.result.structuredContent.result;
+    const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
+    const assignment = read.body.result.structuredContent.result;
+    expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
+    const firstPickup = await pickup();
+    const repeatedPickup = await pickup();
+    expect(firstPickup.assignment).toEqual(assignment);
+    expect(repeatedPickup).toMatchObject({ status: "acknowledged", assignmentId: work.id });
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
+    const late = await pickup();
+    expect(late.offerAvailable).toBe(false);
+    expect(late).not.toHaveProperty("assignment");
+    expect(late).not.toHaveProperty("assignmentId");
   });
 
   it("rejects acknowledgement after the authorizing person loses permission to manage the agent", async () => {

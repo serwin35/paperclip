@@ -282,7 +282,8 @@ function isOrdinaryDiagnosticEnvSetting(key: string, value: string): boolean {
  * tokens (`collectHostEnvironmentTokenSecrets`): as substrings they corrupted
  * unrelated report text ("service" became "ser***REDACTED***ce"). Declared,
  * secret-named and credential-shaped values are always substring-private. An
- * agent's configured environment keeps the fail-closed substring rule. */
+ * agent's configured environment keeps the fail-closed substring rule, except
+ * for undeclared flag values (`isUndeclaredFlagSetting`). */
 function plausibleUndeclaredCredential(key: string, value: string): boolean {
   if (credentialNameSegments(key)) return true;
   return value.length >= 8 && !/^(?:\d+|0x[0-9a-f]+|true|false|on|off|yes|no)$/i.test(value);
@@ -301,6 +302,23 @@ function credentialNameSegments(key: string): boolean {
 }
 
 const BOOLEAN_WORD = /^(?:true|false|on|off|yes|no)$/i;
+const FLAG_VALUE = /^(?:0|1|true|false|on|off|yes|no)$/i;
+const SECRET_NAME = new RegExp(`^(?:${SECRET_NAME_PATTERN})$`, "i");
+
+/**
+ * A flag value (`0`, `1` or a boolean word) under a name that no secret binding
+ * declares and that carries no credential marker. Such a value cannot hold a
+ * credential. Redacted as a substring, it erased every "1" from reset times,
+ * dates and codes in an agent's diagnostics ("resets ***REDACTED***pm").
+ * A declared key or a credential name keeps even a flag value private.
+ */
+export function isUndeclaredFlagSetting(
+  key: string,
+  value: string,
+  declaredKeys: ReadonlySet<string> = new Set(),
+): boolean {
+  return FLAG_VALUE.test(value) && !declaredKeys.has(key) && !SECRET_NAME.test(key) && !credentialNameSegments(key);
+}
 
 /**
  * Host process values under unknown names that are too short or too plain to
@@ -330,16 +348,16 @@ export function collectDiagnosticEnvironmentSecrets(
 ): string[] {
   if (!env || typeof env !== "object") return [];
   const declared = new Set(secretKeys);
-  const secretName = new RegExp(`^(?:${SECRET_NAME_PATTERN})$`, "i");
   const values = new Set<string>();
   for (const [key, value] of Object.entries(env)) {
     if (looksLikeCredentialToken(key)) values.add(key);
     if (typeof value !== "string" || !value) continue;
-    if (declared.has(key) || secretName.test(key) ||
+    if (declared.has(key) || SECRET_NAME.test(key) ||
       containsTransferCapabilityUrl(value, containsStandaloneSecretToken) ||
       redactDiagnosticText(value, REDACTED_COMMAND_TEXT_VALUE, { preserveTransferCapabilities: false }) !== value || looksLikeCredentialJwt(value) ||
       /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/.test(value) ||
-      (!isOrdinaryDiagnosticEnvSetting(key, value) && (!options.hostProcess || plausibleUndeclaredCredential(key, value)))) {
+      (!isOrdinaryDiagnosticEnvSetting(key, value) && !isUndeclaredFlagSetting(key, value, declared) &&
+        (!options.hostProcess || plausibleUndeclaredCredential(key, value)))) {
       values.add(value);
     }
     try {

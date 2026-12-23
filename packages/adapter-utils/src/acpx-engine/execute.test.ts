@@ -3748,6 +3748,24 @@ describe("ACP activity diagnostics", () => {
     expect(result).toMatchObject({ errorCode: "provider_tool_definition_invalid", errorFamily: "configuration" });
     expect(JSON.stringify(result.resultJson?.terminalSessionFailure)).not.toContain("128");
   });
+  it("keeps an undeclared flag out of the limit diagnostic and redacts a declared secret_ref flag", async () => {
+    const root = await makeTempRoot(), cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({ ...buildRuntime(), startTurn: () => ({ events: (async function* () {})(), cancel: async () => {},
+        result: Promise.resolve({ status: "completed", stopReason: "end_turn", _meta: { jetbrains: { air: { version: 1, sessionFailure: {
+          severity: "error", category: "limit", details: "You've hit your 5-hour limit · resets 1pm (Europe/Warsaw); retry true",
+        } } } } }) }) } as never),
+    });
+    const result = await execute({ runId: "limit-reset-time", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd,
+        env: { CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS: "1", CUSTOM_BINDING: "true" } },
+      context: { paperclipSecrets: { manifest: [{ configPath: "env.CUSTOM_BINDING", envKey: "CUSTOM_BINDING" }] } },
+      onMeta: async () => {}, onLog: async () => {} } as never);
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "limit", details: "You've hit your 5-hour limit · resets 1pm (Europe/Warsaw); retry ***REDACTED***",
+    });
+  });
   it.each([
     {
       name: "falls back to transient_upstream for a stall no classifier claimed",

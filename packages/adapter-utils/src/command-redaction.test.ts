@@ -13,6 +13,7 @@ import {
   REDACTED_COMMAND_TEXT_VALUE,
   collectDiagnosticEnvironmentSecrets,
   collectHostEnvironmentTokenSecrets,
+  isUndeclaredFlagSetting,
   looksLikeCredentialJwt,
   redactDiagnosticText,
   redactCommandText,
@@ -225,9 +226,28 @@ describe("diagnostic environment secret selection", () => {
     // Credential names keep short values private, and long opaque values stay private.
     expect(collectDiagnosticEnvironmentSecrets({ AWS_ACCESS_KEY_ID: "1", CUSTOM_BINDING: "opaque-host-secret" }, [],
       { hostProcess: true }).sort()).toEqual(["1", "opaque-host-secret"]);
-    // An agent's configured environment keeps the fail-closed rule.
-    expect(collectDiagnosticEnvironmentSecrets({ CUSTOM_BINDING: "1" })).toEqual(["1"]);
+    // An agent's configured environment keeps the fail-closed rule, except for an
+    // undeclared flag value under a non-credential name; a declaration keeps it private.
+    expect(collectDiagnosticEnvironmentSecrets({ CUSTOM_BINDING: "1" })).toEqual([]);
+    expect(collectDiagnosticEnvironmentSecrets({ CUSTOM_BINDING: "1" }, ["CUSTOM_BINDING"])).toEqual(["1"]);
   });
+
+  it("treats undeclared flag values under non-credential names as public", () => {
+    expect(collectDiagnosticEnvironmentSecrets({ CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS: "1", A: "0", B: "TRUE",
+      C: "false", D: "on", E: "off", F: "yes", G: "No" })).toEqual([]);
+    // Anything beyond a flag value stays private without a declaration.
+    expect(collectDiagnosticEnvironmentSecrets({ RETRIES: "3", C: "A", D: "10", E: "yes please" }).sort())
+      .toEqual(["10", "3", "A", "yes please"]);
+  });
+
+  it.each(["CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "API_KEY_PRODUCTION"])(
+    "recognizes %s as a flag setting only without a declaration or credential name", key => {
+      const ordinary = key === "CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS";
+      expect(isUndeclaredFlagSetting(key, "1")).toBe(ordinary);
+      expect(isUndeclaredFlagSetting(key, "1", new Set([key]))).toBe(false);
+      expect(isUndeclaredFlagSetting(key, "2")).toBe(false);
+    },
+  );
 
   it("keeps short host values private as whole tokens", () => {
     const env = { CHILD_EDITOR: "vi", OPAQUE_SHORT: "k9Q", RUN_PHASE: "RUN", FEATURE_STATE: "off", LEVEL: "2",

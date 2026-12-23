@@ -1,4 +1,9 @@
-import { collectDiagnosticEnvironmentSecrets, redactDiagnosticText, REDACTED_COMMAND_TEXT_VALUE } from "../command-redaction.js";
+import {
+  collectDiagnosticEnvironmentSecrets,
+  isUndeclaredFlagSetting,
+  redactDiagnosticText,
+  REDACTED_COMMAND_TEXT_VALUE,
+} from "../command-redaction.js";
 import type { AdapterExecutionResult } from "../types.js";
 
 export interface AcpxTerminalSessionFailure {
@@ -32,13 +37,17 @@ export function classifyToolDefinitionFailure(
 // Leave room under the server's 64 KiB run-log chunk limit even when every
 // retained character needs JSON escaping. The transcript stores the text once.
 const FIELD_LIMITS = { title: 4096, details: 24576 } as const;
-const PUBLIC_BOOLEAN_ENV_KEYS = new Set([
-  "OPENCODE_ALLOW_ALL_MODELS", "CLAUDE_CODE_USE_BEDROCK", "GOOGLE_GENAI_USE_GCA",
-  "CI", "NO_COLOR", "FORCE_COLOR",
-]);
 
-function isPublicBooleanSetting(key: string, value: string): boolean {
-  return PUBLIC_BOOLEAN_ENV_KEYS.has(key.toUpperCase()) && /^(?:0|1|true|false)$/i.test(value);
+/** Env keys of the agent's resolved `secret_ref` bindings, from the run's
+ * `context.paperclipSecrets.manifest`. A malformed manifest yields no keys. */
+export function declaredSecretEnvKeys(paperclipSecrets: unknown): string[] {
+  if (!paperclipSecrets || typeof paperclipSecrets !== "object") return [];
+  const manifest = (paperclipSecrets as { manifest?: unknown }).manifest;
+  if (!Array.isArray(manifest)) return [];
+  return manifest.flatMap((entry: unknown) => {
+    const envKey = entry && typeof entry === "object" ? (entry as { envKey?: unknown }).envKey : null;
+    return typeof envKey === "string" && envKey ? [envKey] : [];
+  });
 }
 
 /** Keep provider diagnostics in the run, after redaction and before truncation. */
@@ -47,12 +56,16 @@ export function sanitizeTerminalSessionFailure(
   env: Record<string, string>,
   authToken?: string,
   configuredEnv: Record<string, unknown> = {},
+  declaredSecretKeys: readonly string[] = [],
 ): AcpxTerminalSessionFailureDiagnostic {
-  const secrets = collectDiagnosticEnvironmentSecrets(env);
+  const declared = new Set(declaredSecretKeys);
+  const secrets = collectDiagnosticEnvironmentSecrets(env, declared);
   // Configured values can be resolved secret_refs under arbitrary names (for
   // example DATABASE_URL). Key-name heuristics cannot establish they are public.
+  // Only a flag value under an undeclared, non-credential name is (it cannot hold
+  // a credential, and as a substring it would hide every "1" in the message).
   for (const [key, value] of Object.entries(configuredEnv)) {
-    if (typeof value === "string" && value && !isPublicBooleanSetting(key, value)) secrets.push(value);
+    if (typeof value === "string" && value && !isUndeclaredFlagSetting(key, value, declared)) secrets.push(value);
   }
   if (authToken) secrets.push(authToken);
   const secretForms = [...new Set(secrets.flatMap((value) => {

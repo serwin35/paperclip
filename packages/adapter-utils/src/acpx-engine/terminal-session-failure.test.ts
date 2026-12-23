@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { classifyToolDefinitionFailure, formatTerminalSessionFailure, sanitizeTerminalSessionFailure } from "./terminal-session-failure.js";
+import {
+  classifyToolDefinitionFailure,
+  declaredSecretEnvKeys,
+  formatTerminalSessionFailure,
+  sanitizeTerminalSessionFailure,
+} from "./terminal-session-failure.js";
 
 describe("terminal session failure diagnostics", () => {
   it.each([
@@ -116,6 +121,51 @@ describe("terminal session failure diagnostics", () => {
       OPENCODE_ALLOW_ALL_MODELS: "1",
     }, undefined, { OPENCODE_ALLOW_ALL_MODELS: "1" });
     expect(diagnostic.details).toBe(details);
+  });
+
+  it.each(["1", "true", "On"])("keeps the limit reset time readable with an undeclared flag set to %s", (flag) => {
+    const details = "You've hit your 5-hour limit · resets 1pm (Europe/Warsaw); on 2026-12-11 retry yes";
+    const env = { CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS: flag };
+    expect(sanitizeTerminalSessionFailure({ category: "limit", details }, env, undefined, env).details).toBe(details);
+  });
+
+  it("keeps declared secret_ref values private as substrings, flag values included", () => {
+    const env = { CUSTOM_BINDING: "1", OTHER_BINDING: "abc", CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS: "1" };
+    const declared = ["CUSTOM_BINDING", "OTHER_BINDING"];
+    const details = "resets 1pm; xabcx";
+    expect(sanitizeTerminalSessionFailure({ category: "limit", details }, env, undefined, env, declared).details)
+      .toBe("resets ***REDACTED***pm; x***REDACTED***x");
+    // The configured-env path alone also honours the declaration.
+    expect(sanitizeTerminalSessionFailure({ category: "limit", details }, {}, undefined, env, declared).details)
+      .toBe("resets ***REDACTED***pm; x***REDACTED***x");
+  });
+
+  it.each([["GITHUB_TOKEN", "1"], ["PROVIDER_API_KEY", "1"], ["DB_PASSWORD", "true"], ["AWS_ACCESS_KEY_ID", "1"]])(
+    "keeps a flag value under the credential name %s private without a declaration", (key, value) => {
+      const env = { [key]: value };
+      const details = `resets 1pm; value true`;
+      const expected = details.replaceAll(value, "***REDACTED***");
+      expect(sanitizeTerminalSessionFailure({ category: "limit", details }, env, undefined, env).details).toBe(expected);
+      expect(sanitizeTerminalSessionFailure({ category: "limit", details }, {}, undefined, env).details).toBe(expected);
+    },
+  );
+
+  it("keeps non-flag values under ordinary names private", () => {
+    const env = { RETRIES: "3", CUSTOM_SETTING: "A" };
+    expect(sanitizeTerminalSessionFailure({ category: "limit", details: "attempt 3 of A" }, env, undefined, env).details)
+      .toBe("attempt ***REDACTED*** of ***REDACTED***");
+  });
+
+  it("reads declared env keys from the secret manifest", () => {
+    expect(declaredSecretEnvKeys({ manifest: [
+      { configPath: "env.API_TOKEN", envKey: "API_TOKEN" },
+      { configPath: "headers.x", envKey: null },
+      { envKey: "" }, "garbage", null, { envKey: 42 },
+      { configPath: "env.CUSTOM_BINDING", envKey: "CUSTOM_BINDING" },
+    ] })).toEqual(["API_TOKEN", "CUSTOM_BINDING"]);
+    for (const malformed of [undefined, null, "x", {}, { manifest: "x" }]) {
+      expect(declaredSecretEnvKeys(malformed)).toEqual([]);
+    }
   });
 
   it("redacts short credentials even inside words, paths and punctuated strings", () => {

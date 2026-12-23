@@ -748,7 +748,9 @@ describe("run failure diagnostics", () => {
     const env = { PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_DB_BACKUP_RETENTION_DAYS: "1" };
     expect(collectRunFailureSecretValues(env)).toEqual([]);
     expect(collectRunFailureSecretValues(env, ["PAPERCLIP_DB_BACKUP_ENABLED"])).toEqual(["false"]);
-    expect(collectRunFailureSecretValues({ CUSTOM_BINDING: "1" })).toEqual(["1"]);
+    // An undeclared flag value is public; the same value under a declared key is not.
+    expect(collectRunFailureSecretValues({ CUSTOM_BINDING: "1" })).toEqual([]);
+    expect(collectRunFailureSecretValues({ CUSTOM_BINDING: "1" }, ["CUSTOM_BINDING"])).toEqual(["1"]);
     expect(collectRunFailureSecretValues({ PAPERCLIP_DB_BACKUP_ENABLED: "opaque" })).toEqual(["opaque"]);
   });
   it("preserves generic exceptions, numeric codes and nested network causes", () => {

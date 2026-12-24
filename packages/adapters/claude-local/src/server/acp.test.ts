@@ -2067,6 +2067,13 @@ describe("resolveClaudeAcpBillingIdentity", () => {
 });
 
 describe("createClaudeAcpCompactionLoopGuard", () => {
+  it("survives a compaction longer than a minute that repeats its status banner", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    for (const text of ["Compacting...", "Compacting...", "Compacting...", "\n\nCompacting completed."]) {
+      expect(guard.observeEvent({ type: "text_delta", text, stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    }
+  });
+
   it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
     const guard = createClaudeAcpCompactionLoopGuard();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();

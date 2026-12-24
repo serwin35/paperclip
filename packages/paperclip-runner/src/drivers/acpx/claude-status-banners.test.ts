@@ -51,6 +51,14 @@ describe("createClaudeCompactionLoopGuard", () => {
   const completed = classifyClaudeStatusBanner("\n\nCompacting completed.", null)!;
   const failed = classifyClaudeStatusBanner("\n\nCompacting failed: Conversation too long", null)!;
 
+  it("survives a compaction longer than a minute that repeats its status banner", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    for (const banner of [running, running, running, completed]) {
+      expect(guard.observeBanner(banner)).toBeNull();
+    }
+    expect(guard.tripped).toBeNull();
+  });
+
   it("allows a single compaction and repeated compactions separated by real progress", () => {
     const guard = createClaudeCompactionLoopGuard();
     expect(guard.observeBanner(running)).toBeNull();

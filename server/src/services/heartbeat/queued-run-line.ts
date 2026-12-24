@@ -234,6 +234,8 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>;
     issueById: Map<string, { status: string; priority: string | null; createdByUserId?: string | null }>;
     shareDeferred?: (runId: string) => boolean;
+    /** Check who asked for the runs even when the agent has only one, to order runs across agents. */
+    checkPersonOrigin?: boolean;
     now: Date;
   },
 ): Promise<{ facts: Array<QueuedRunDispatchFacts & { run: R }>; dispatchInput: QueuedRunDispatchInput; personOriginChecked: boolean }> {
@@ -242,7 +244,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   const issueIdOf = (run: R) => readNonEmptyString(parseObject(run.contextSnapshot).issueId);
   const sourceRunIdOf = (run: R) =>
     readNonEmptyString(parseObject(run.contextSnapshot).previousRunId) ?? run.retryOfRunId ?? null;
-  const personOriginChecked = queuedRuns.length > 1;
+  const personOriginChecked = input.checkPersonOrigin ?? queuedRuns.length > 1;
   const requestIds = personOriginChecked
     ? [...new Set(queuedRuns.flatMap((run) => (run.wakeupRequestId ? [run.wakeupRequestId] : [])))]
     : [];

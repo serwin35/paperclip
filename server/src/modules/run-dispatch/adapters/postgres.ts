@@ -19,7 +19,7 @@ import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { aliasedTable, and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { aliasedTable, and, asc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -44,7 +44,8 @@ import {
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
-import { quotaResetSpreadMs } from "../../../services/provider-quota-retry.js";
+import { issueRunPriorityRank, queuedRunDispatchFacts } from "../../../services/heartbeat/queued-run-line.js";
+import type { QueuedRunDispatchFacts } from "../../../services/heartbeat/queued-run-dispatch-order.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import {
   agentScopeFields,
@@ -120,6 +121,19 @@ import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
+
+/** How soon a quota retry refused by the per-provider limit checks for a free slot again. */
+const QUOTA_RECOVERY_SLOT_RECHECK_MS = 60_000;
+
+function groupBy<T>(rows: readonly T[], keyOf: (row: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const group = groups.get(keyOf(row));
+    if (group) group.push(row);
+    else groups.set(keyOf(row), [row]);
+  }
+  return groups;
+}
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -718,22 +732,63 @@ export function createPostgresRunDispatchAdapter(
       (${sourceRun.resultJson}->>'errorFamily' = 'provider_quota' OR
        (nullif(${sourceRun.resultJson}->>'errorFamily', '') IS NULL AND ${sourceRun.errorCode} = 'provider_quota'))
     ))`;
-    return db.select({
+    const isWaiting = sql<boolean>`jsonb_typeof(${heartbeatRuns.resultJson}->'quotaRecoveryWait') is not distinct from 'object'`;
+    const isDue = lte(heartbeatRuns.scheduledRetryAt, input.now);
+    const list = (condition: SQL | undefined) => db.select({
       runId: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
       adapterType: agents.adapterType,
       quotaRecovery: isQuotaRecovery,
+      quotaRecoveryWaiting: isWaiting,
     }).from(heartbeatRuns)
       .leftJoin(sourceRun, eq(sourceRun.id, heartbeatRuns.retryOfRunId))
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
       .where(and(
         sql`${heartbeatRuns.status} = 'scheduled_retry'`,
         sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
-        lte(heartbeatRuns.scheduledRetryAt, input.now),
+        condition,
         input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
       ))
-      .orderBy(asc(heartbeatRuns.scheduledRetryAt), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
-      .limit(input.limit);
+      .orderBy(asc(heartbeatRuns.scheduledRetryAt), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+    const ordinary = await list(and(isDue, sql`${isQuotaRecovery} is not true`)).limit(input.limit);
+    const quota = await list(and(or(isDue, isWaiting), isQuotaRecovery));
+    return [...ordinary, ...quota];
+  }
+
+  async function loadQuotaRetryDispatchFacts(input: { runIds: string[]; now: Date }): Promise<QueuedRunDispatchFacts[]> {
+    if (input.runIds.length === 0) return [];
+    const runs = await db.select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      createdAt: heartbeatRuns.createdAt,
+      wakeupRequestId: heartbeatRuns.wakeupRequestId,
+      retryOfRunId: heartbeatRuns.retryOfRunId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, input.runIds));
+    const facts: QueuedRunDispatchFacts[] = [];
+    for (const [companyId, companyRuns] of groupBy(runs, (run) => run.companyId)) {
+      const issueIds = [...new Set(companyRuns.flatMap((run) => {
+        const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        return issueId && isUuidLike(issueId) ? [issueId] : [];
+      }))];
+      const [dependencyReadiness, issueRows] = issueIds.length > 0
+        ? await Promise.all([
+          issueService(db).listDependencyReadiness(companyId, issueIds),
+          db.select({ id: issues.id, status: issues.status, priority: issues.priority, createdByUserId: issues.createdByUserId })
+            .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds))),
+        ])
+        : [new Map<string, { isDependencyReady: boolean }>(), []];
+      const issueById = new Map(issueRows.map((issue) => [issue.id, issue]));
+      for (const [agentId, queuedRuns] of groupBy(companyRuns, (run) => run.agentId)) {
+        const agentFacts = await queuedRunDispatchFacts(db, {
+          agent: { id: agentId, companyId }, queuedRuns, dependencyReadiness, issueById, checkPersonOrigin: true, now: input.now,
+        });
+        facts.push(...agentFacts.facts);
+      }
+    }
+    return facts;
   }
 
   async function listActiveQuotaRetries() {
@@ -744,29 +799,36 @@ export function createPostgresRunDispatchAdapter(
        (nullif(${sourceRun.resultJson}->>'errorFamily', '') IS NULL AND ${sourceRun.errorCode} = 'provider_quota'))
     ))`;
     const rows: Array<{
+      agentId: string;
       adapterType: string;
       runtimeConfig: unknown;
       activeCount: number;
       queuedCount: number;
       agentRunningCount: number;
+      queuedPriorities: Array<string | null> | null;
     }> = await db.select({
+      agentId: agents.id,
       adapterType: agents.adapterType,
       runtimeConfig: agents.runtimeConfig,
       activeCount: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'running')::int`,
       queuedCount: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'queued')::int`,
       agentRunningCount: sql<number>`(select count(*)::int from heartbeat_runs agent_running_run
         where agent_running_run.agent_id = ${agents.id} and agent_running_run.status = 'running')`,
+      queuedPriorities: sql<Array<string | null> | null>`json_agg(${issues.priority}) filter (where ${heartbeatRuns.status} = 'queued')`,
     }).from(heartbeatRuns)
+      .leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
       .leftJoin(sourceRun, eq(sourceRun.id, heartbeatRuns.retryOfRunId))
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
       .where(and(inArray(heartbeatRuns.status, ["queued", "running"]), isQuotaRecovery))
       .groupBy(agents.id);
     return rows.map((row) => ({
+      agentId: row.agentId,
       adapterType: row.adapterType,
       activeCount: row.activeCount,
       queuedCount: row.queuedCount,
       agentRunningCount: row.agentRunningCount,
       agentMaxConcurrentRuns: normalizeMaxConcurrentRuns(parseObject(parseObject(row.runtimeConfig).heartbeat).maxConcurrentRuns),
+      bestQueuedPriorityRank: row.queuedPriorities?.length ? Math.min(...row.queuedPriorities.map(issueRunPriorityRank)) : null,
     }));
   }
 
@@ -777,13 +839,15 @@ export function createPostgresRunDispatchAdapter(
         .limit(1).then((rows) => rows[0] ?? null);
       if (!run) return false;
       const oldWait = parseObject(parseObject(run.resultJson).quotaRecoveryWait);
-      const scheduledRetryAt = new Date(input.now.getTime() + 5 * 60_000 + quotaResetSpreadMs(run.issueId ?? run.id));
-      const contextSnapshot = { ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() };
-      const resultJson = { ...parseObject(run.resultJson), quotaRecoveryWait: { provider: input.provider, limit: input.limit } };
+      // The reset spread was applied when the retry was scheduled. A waiting retry
+      // only rechecks soon; every sweep offers free slots to all of them by priority.
+      const scheduledRetryAt = new Date(input.now.getTime() + QUOTA_RECOVERY_SLOT_RECHECK_MS);
+      const wait = JSON.stringify({ quotaRecoveryWait: { provider: input.provider, limit: input.limit } });
       const [updated] = await tx.update(heartbeatRuns).set({
         scheduledRetryAt,
-        contextSnapshot,
-        resultJson,
+        // Merged in SQL: a comment queued on the parked run must survive the repeated rechecks.
+        contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{scheduledRetryAt}', to_jsonb(${scheduledRetryAt.toISOString()}::text))`,
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${wait}::jsonb`,
         updatedAt: input.now,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "scheduled_retry"))).returning({ id: heartbeatRuns.id });
       if (!updated) return false;
@@ -801,6 +865,14 @@ export function createPostgresRunDispatchAdapter(
       }
       return true;
     });
+  }
+
+  async function releaseQuotaRecoveryRetry(input: { runId: string; now: Date }) {
+    await db.update(heartbeatRuns).set({
+      scheduledRetryAt: input.now,
+      resultJson: sql`${heartbeatRuns.resultJson} - 'quotaRecoveryWait'`,
+      updatedAt: input.now,
+    }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "scheduled_retry")));
   }
 
   async function loadStalenessFacts(
@@ -1960,7 +2032,9 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     listActiveQuotaRetries,
+    loadQuotaRetryDispatchFacts,
     deferQuotaRecoveryRetry,
+    releaseQuotaRecoveryRetry,
     cancelStaleQueuedRun,
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,

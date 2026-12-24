@@ -89,6 +89,7 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
       reader: adapter,
       promoteScheduledRetry,
       deferQuotaRecoveryRetry: adapter.deferQuotaRecoveryRetry?.bind(adapter),
+      releaseQuotaRecoveryRetry: adapter.releaseQuotaRecoveryRetry?.bind(adapter),
     }),
     cancelStaleQueuedRun: createCancelStaleQueuedRun({
       writer: adapter,

@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/exter
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -37,6 +37,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "./postgres.js";
+import { createRunDispatch } from "../index.js";
 import { settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { projectTaskInterruption } from "../../../services/task-interruption-presentation.js";
@@ -145,6 +146,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     companyId: string;
     issueId: string;
     status: string;
+    priority?: string;
     assigneeAgentId?: string | null;
     executionState?: Record<string, unknown> | null;
   }) {
@@ -153,7 +155,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       companyId: input.companyId,
       title: "Run-dispatch adapter fixture issue",
       status: input.status,
-      priority: "medium",
+      priority: input.priority ?? "medium",
       assigneeAgentId: input.assigneeAgentId ?? null,
       executionState: input.executionState ?? null,
     });
@@ -242,9 +244,8 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
 
     expect(await adapter.deferQuotaRecoveryRetry!({ runId: boundedNoFamily, provider: "anthropic", limit: 3, now })).toBe(true);
     const [deferred] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, boundedNoFamily));
-    expect(deferred?.scheduledRetryAt?.getTime()).toBeGreaterThanOrEqual(now.getTime() + 6 * 60_000);
-    expect(deferred?.scheduledRetryAt?.getTime()).toBeLessThanOrEqual(now.getTime() + 20 * 60_000);
-    expect(deferred?.contextSnapshot).toMatchObject({ scheduledRetryAt: deferred?.scheduledRetryAt?.toISOString() });
+    expect(deferred?.scheduledRetryAt).toEqual(new Date(now.getTime() + 60_000));
+    expect(deferred?.contextSnapshot).toMatchObject({ issueId, scheduledRetryAt: deferred?.scheduledRetryAt?.toISOString() });
     expect(deferred?.resultJson).toMatchObject({ quotaRecoveryWait: { provider: "anthropic", limit: 3 } });
     await adapter.deferQuotaRecoveryRetry!({ runId: boundedNoFamily, provider: "anthropic", limit: 3, now: new Date(now.getTime() + 60_000) });
     expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, boundedNoFamily))).toHaveLength(1);
@@ -264,8 +265,105 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     await seedRun({ companyId, agentId, status: "running" });
 
     await expect(createPostgresRunDispatchAdapter(db).listActiveQuotaRetries!()).resolves.toEqual([
-      { adapterType: "claude_local", activeCount: 1, queuedCount: 1, agentRunningCount: 2, agentMaxConcurrentRuns: 2 },
+      { agentId, adapterType: "claude_local", activeCount: 1, queuedCount: 1, agentRunningCount: 2, agentMaxConcurrentRuns: 2,
+        bestQueuedPriorityRank: 4 },
     ]);
+  });
+
+  describe("quota retries waiting for a provider slot", () => {
+    const now = new Date("2026-12-24T20:29:00.000Z");
+    const later = (ms: number) => new Date(now.getTime() + ms);
+
+    beforeEach(() => { vi.stubEnv("PAPERCLIP_QUOTA_RECOVERY_MAX_CONCURRENT_PER_PROVIDER", "3"); });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    async function seedClaudeAgent(companyId: string, maxConcurrentRuns = 5) {
+      const agentId = randomUUID();
+      await seedAgent({ id: agentId, companyId, name: `Claude ${agentId.slice(0, 6)}` });
+      await db.update(agents).set({ adapterType: "claude_local", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns } } })
+        .where(eq(agents.id, agentId));
+      return agentId;
+    }
+
+    async function seedQuotaRetry(input: { companyId: string; agentId: string; priority: string; dueAt: Date;
+      status?: "scheduled_retry" | "running" | "queued" }) {
+      const issueId = randomUUID();
+      await seedIssue({ companyId: input.companyId, issueId, status: "in_progress", priority: input.priority, assigneeAgentId: input.agentId });
+      const sourceId = await seedRun({ companyId: input.companyId, agentId: input.agentId, contextSnapshot: { issueId }, now: later(-120 * 60_000) });
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: later(-119 * 60_000), errorCode: "provider_quota",
+        resultJson: { errorFamily: "provider_quota" } }).where(eq(heartbeatRuns.id, sourceId));
+      const runId = await seedRun({ companyId: input.companyId, agentId: input.agentId, status: input.status ?? "scheduled_retry",
+        now: input.dueAt, contextSnapshot: { issueId, retryOfRunId: sourceId }, scheduledRetryReason: "transient_failure" });
+      await db.update(heartbeatRuns).set({ issueId, retryOfRunId: sourceId, scheduledRetryAttempt: 1,
+        createdAt: later(-119 * 60_000) }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      return runId;
+    }
+
+    const runRow = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then((rows) => rows[0]!);
+    const finish = (id: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(eq(heartbeatRuns.id, id));
+
+    it("gives the only free slot to a critical task over a medium one that was due earlier, then the next one as soon as it frees", async () => {
+      const { companyId } = await seedCompanyAndAgent();
+      const busyAgent = await seedClaudeAgent(companyId);
+      const running = [
+        await seedQuotaRetry({ companyId, agentId: busyAgent, priority: "low", dueAt: later(-600_000), status: "running" }),
+        await seedQuotaRetry({ companyId, agentId: busyAgent, priority: "low", dueAt: later(-600_000), status: "running" }),
+      ];
+      // Different agents, one waiting run each: the order has to hold across the whole provider pool.
+      const medium = await seedQuotaRetry({ companyId, agentId: await seedClaudeAgent(companyId), priority: "medium", dueAt: later(-300_000) });
+      const high = await seedQuotaRetry({ companyId, agentId: await seedClaudeAgent(companyId), priority: "high", dueAt: later(-200_000) });
+      const critical = await seedQuotaRetry({ companyId, agentId: await seedClaudeAgent(companyId), priority: "critical", dueAt: later(-1_000) });
+      const dispatch = createRunDispatch(db);
+
+      expect((await dispatch.promoteDueScheduledRetries({ now, cutoff: null })).runIds).toEqual([critical]);
+      for (const id of [medium, high]) {
+        expect(await runRow(id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: later(60_000),
+          resultJson: { quotaRecoveryWait: { provider: "anthropic", limit: 3 } } });
+      }
+
+      // The limit still holds while all three slots are taken.
+      expect((await dispatch.promoteDueScheduledRetries({ now: later(5_000), cutoff: null })).runIds).toEqual([]);
+
+      // Neither waiting retry has reached its recheck time, yet the first check after a slot frees starts the more urgent one.
+      await finish(running[0]!);
+      expect((await dispatch.promoteDueScheduledRetries({ now: later(10_000), cutoff: null })).runIds).toEqual([high]);
+      expect((await runRow(high)).resultJson).not.toHaveProperty("quotaRecoveryWait");
+      expect((await dispatch.promoteDueScheduledRetries({ now: later(15_000), cutoff: null })).runIds).toEqual([]);
+
+      await finish(running[1]!);
+      expect((await dispatch.promoteDueScheduledRetries({ now: later(20_000), cutoff: null })).runIds).toEqual([medium]);
+      expect(await dispatch.nextScheduledRetryAt({ cutoff: null })).toBeNull();
+    });
+
+    it("keeps a comment queued on a waiting retry across rechecks", async () => {
+      const { companyId } = await seedCompanyAndAgent();
+      const run = await seedQuotaRetry({ companyId, agentId: await seedClaudeAgent(companyId), priority: "high", dueAt: later(-1_000) });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      await adapter.deferQuotaRecoveryRetry!({ runId: run, provider: "anthropic", limit: 3, now });
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"wakeCommentIds":["comment-1"]}'::jsonb` })
+        .where(eq(heartbeatRuns.id, run));
+      await adapter.deferQuotaRecoveryRetry!({ runId: run, provider: "anthropic", limit: 3, now: later(60_000) });
+      expect((await runRow(run)).contextSnapshot).toMatchObject({ wakeCommentIds: ["comment-1"],
+        scheduledRetryAt: later(120_000).toISOString() });
+    });
+
+    it("does not drain the pool into the queue of an agent without free run slots", async () => {
+      const { companyId } = await seedCompanyAndAgent();
+      const fullAgent = await seedClaudeAgent(companyId, 1);
+      await seedRun({ companyId, agentId: fullAgent, status: "running" });
+      const queued = await seedQuotaRetry({ companyId, agentId: fullAgent, priority: "high", dueAt: later(-600_000), status: "queued" });
+      const medium = await seedQuotaRetry({ companyId, agentId: fullAgent, priority: "medium", dueAt: later(-300_000) });
+      const dispatch = createRunDispatch(db);
+
+      expect((await dispatch.promoteDueScheduledRetries({ now, cutoff: null })).runIds).toEqual([]);
+      expect((await runRow(medium)).status).toBe("scheduled_retry");
+
+      // A more urgent retry still joins that queue, where it can take the agent's next slot.
+      const critical = await seedQuotaRetry({ companyId, agentId: fullAgent, priority: "critical", dueAt: later(-1_000) });
+      expect((await dispatch.promoteDueScheduledRetries({ now: later(5_000), cutoff: null })).runIds).toEqual([critical]);
+      expect((await runRow(queued)).status).toBe("queued");
+    });
   });
 
 

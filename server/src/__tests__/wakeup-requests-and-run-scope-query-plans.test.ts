@@ -214,11 +214,15 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     const dueRetriesCaptured = await captureClientQueries(db, () =>
       runDispatch.listDueRetries({ now, cutoff: null, limit: 25 }),
     );
-    expect(dueRetriesCaptured.result).toEqual([{ runId: dueRetryRunId, companyId }]);
+    expect(dueRetriesCaptured.result).toEqual([expect.objectContaining({ runId: dueRetryRunId, companyId })]);
     const dueRetriesQuery = dueRetriesCaptured.queries.find((q) => q.query.includes('from "heartbeat_runs"'));
     expect(dueRetriesQuery).toBeDefined();
     const dueRetriesTree = await explainGenericPlanTree(db, dueRetriesQuery!);
     const dueRetriesNodes = await explainGenericPlan(db, dueRetriesQuery!);
+    // The quota retry pool is read by its own query, without a limit.
+    const quotaPoolQuery = dueRetriesCaptured.queries.find((q) => q.query.includes("quotaRecoveryWait") && !q.query.includes(" limit "));
+    expect(quotaPoolQuery).toBeDefined();
+    const quotaPoolNodes = await explainGenericPlan(db, quotaPoolQuery!);
 
     const nextRetryCaptured = await captureClientQueries(db, () =>
       runDispatch.nextScheduledRetryAt({ cutoff: null }),
@@ -274,6 +278,8 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     expect(dueRetriesNodes.some((n) => n.index === "heartbeat_runs_scheduled_retry_due_idx")).toBe(true);
     expect(dueRetriesQuery!.query).not.toContain('"context_snapshot"');
     expect(totalSharedBuffers(dueRetriesTree)).toBeLessThan(15);
+    expect(quotaPoolNodes.some((n) => n.type === "Seq Scan")).toBe(false);
+    expect(quotaPoolNodes.some((n) => n.index === "heartbeat_runs_scheduled_retry_due_idx")).toBe(true);
 
     expect(nextRetryNodes.some((n) => n.type === "Seq Scan")).toBe(false);
     expect(nextRetryNodes.some((n) => n.index === "heartbeat_runs_scheduled_retry_due_idx")).toBe(true);

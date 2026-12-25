@@ -112,6 +112,28 @@ queued task's parent chain by the `(company_id, id)` unique index and stopping
 at the first person-created task (at most 32 levels). It runs only when the
 agent has more than one queued run.
 
+### Retries after a provider quota failure
+
+A retry of a run that failed on the provider's quota first waits, as a
+`scheduled_retry` run, for one of a few slots shared by every agent on that
+provider (`PAPERCLIP_QUOTA_RECOVERY_MAX_CONCURRENT_PER_PROVIDER`, default 3,
+0 turns the limit off). Only then does it join its agent's queue. The sweep is
+`createPromoteDueScheduledRetries` in `server/src/modules/run-dispatch`.
+
+- **Order.** Free slots go to the waiting retries in the dispatch order above,
+  taken over the whole pool instead of one agent. The oldest-run share carries
+  over between sweeps in process memory, so a restart only resets its count.
+- **Waiting.** A retry that finds no slot keeps a `quotaRecoveryWait` marker and
+  rechecks after 60 seconds. Every sweep considers all marked retries, also
+  those whose recheck time has not come, so the first sweep after a slot frees
+  starts the most urgent one. The random 1 to 15 minute spread applies only
+  when the retry is first scheduled from the provider's reset time.
+- **Busy agents.** A queued retry holds a provider slot only while its agent has
+  a free run slot. While an agent has a queued quota retry it cannot start,
+  another one joins that queue only if its task has a higher priority.
+  Otherwise the pool would drain into busy agents' queues, where the provider
+  limit no longer applies.
+
 ## Run history authorization reads
 
 Run history reuses the authorization service's batch read API for distinct task

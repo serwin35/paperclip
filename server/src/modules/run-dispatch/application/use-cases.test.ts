@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createCancelStaleQueuedRun,
   createDispatchResolvedInteractionIfCurrent,
@@ -7,6 +7,7 @@ import {
   createPromoteScheduledRetry,
 } from "./use-cases.js";
 import type { DueRetryRun, RunDispatchWriter, ScheduledRetryReader } from "./ports.js";
+import type { QueuedRunDispatchFacts } from "../../../services/heartbeat/queued-run-dispatch-order.js";
 
 function fakeReader(dueRuns: DueRetryRun[] = []): ScheduledRetryReader & { evaluateCalls: unknown[] } {
   const evaluateCalls: unknown[] = [];
@@ -273,6 +274,74 @@ describe("createPromoteDueScheduledRetries", () => {
       if (prior === undefined) delete process.env.PAPERCLIP_QUOTA_RECOVERY_MAX_CONCURRENT_PER_PROVIDER;
       else process.env.PAPERCLIP_QUOTA_RECOVERY_MAX_CONCURRENT_PER_PROVIDER = prior;
     }
+  });
+
+  describe("when quota retries compete for provider slots", () => {
+    const now = new Date("2026-12-24T20:29:00.000Z");
+    const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+    const quotaRetry = (runId: string, extra: Partial<DueRetryRun> = {}): DueRetryRun =>
+      ({ runId, companyId: "company-1", agentId: `agent-${runId}`, quotaRecovery: true, adapterType: "claude_local", ...extra });
+    const facts = (id: string, priorityRank: number, createdAt = minutesAgo(5)): QueuedRunDispatchFacts => ({ id, createdAt, priorityRank,
+      wakeReason: "issue_assigned", requestedByUser: false, sourceEndedAt: null, readinessRank: 0 });
+
+    beforeEach(() => { vi.stubEnv("PAPERCLIP_QUOTA_RECOVERY_MAX_CONCURRENT_PER_PROVIDER", "3"); });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    /** A pool whose promoted runs keep their slot until the test releases it. */
+    function pool(initial: Array<{ run: DueRetryRun; facts: QueuedRunDispatchFacts }>, held: number) {
+      let waiting = [...initial];
+      const state = { held, calls: [] as string[] };
+      const reader = Object.assign(fakeReader(), {
+        async listDueRetries() { return waiting.map((entry) => entry.run); },
+        async listActiveQuotaRetries() { return [{ adapterType: "claude_local", activeCount: state.held }]; },
+        async loadQuotaRetryDispatchFacts(input: { runIds: string[] }) {
+          return waiting.filter((entry) => input.runIds.includes(entry.run.runId)).map((entry) => entry.facts);
+        },
+      });
+      const writer = fakeWriter({
+        async promoteOrCancelDueRetry(input) {
+          state.calls.push(`promote:${input.runId}`);
+          waiting = waiting.filter((entry) => entry.run.runId !== input.runId);
+          state.held += 1;
+          return { outcome: "promoted", postCommitEffects: [] };
+        },
+        async deferQuotaRecoveryRetry(input) { state.calls.push(`defer:${input.runId}`); return true; },
+        async releaseQuotaRecoveryRetry(input) { state.calls.push(`release:${input.runId}`); },
+      });
+      const promote = createPromoteDueScheduledRetries({ reader, promoteScheduledRetry: createPromoteScheduledRetry({ writer }),
+        deferQuotaRecoveryRetry: writer.deferQuotaRecoveryRetry, releaseQuotaRecoveryRetry: writer.releaseQuotaRecoveryRetry });
+      return { state, sweep: () => promote({ cutoff: null, now }) };
+    }
+
+    it("offers a single free slot by task priority, not by due time", async () => {
+      const { state, sweep } = pool([
+        { run: quotaRetry("medium-due-first"), facts: facts("medium-due-first", 2) },
+        { run: quotaRetry("critical-due-last"), facts: facts("critical-due-last", 0) },
+      ], 2);
+      expect((await sweep()).runIds).toEqual(["critical-due-last"]);
+      expect(state.calls).toEqual(["promote:critical-due-last", "defer:medium-due-first"]);
+    });
+
+    it("makes a waiting retry due before promoting it", async () => {
+      const { state, sweep } = pool([{ run: quotaRetry("waiting", { quotaRecoveryWaiting: true }), facts: facts("waiting", 2) }], 3);
+      expect((await sweep()).runIds).toEqual([]);
+      state.held = 2;
+      expect((await sweep()).runIds).toEqual(["waiting"]);
+      expect(state.calls).toEqual(["defer:waiting", "release:waiting", "promote:waiting"]);
+    });
+
+    it("carries the queue's oldest-run share over between sweeps, so an old low-priority retry is not starved", async () => {
+      const { state, sweep } = pool([
+        { run: quotaRetry("low-oldest"), facts: facts("low-oldest", 3, minutesAgo(180)) },
+        ...Array.from({ length: 6 }, (_, i) => ({ run: quotaRetry(`high-${i}`), facts: facts(`high-${i}`, 1, minutesAgo(100 - i)) })),
+      ], 2);
+      const order: string[] = [];
+      for (let sweeps = 0; sweeps < 4; sweeps += 1) {
+        state.held = 2;
+        order.push(...(await sweep()).runIds);
+      }
+      expect(order).toEqual(["high-0", "high-1", "high-2", "low-oldest"]);
+    });
   });
 
   it("keeps due order and caps a sweep at 50 runs", async () => {

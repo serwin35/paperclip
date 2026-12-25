@@ -4,8 +4,9 @@ import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coerci
 import {
   classifyClaudeStatusBanner,
   CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
-  createClaudeCompactionLoopGuard,
+  createClaudeCompactionTracker,
   isClaudeContextWindowExhaustedText,
+  type ClaudeCompactionLoopTrip,
 } from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
@@ -196,8 +197,8 @@ let host: AcpxRuntimeHost | null = null;
 let activeHostCleanup: Promise<void> | null = null;
 let failedAdmissionCleanup: Promise<void> | null = null;
 let openParams: AcpxSidecarOpenParams | null = null;
-/** Claude compaction banners seen by this sidecar; pairs start and end notices. */
-let claudeCompactionCount = 0;
+/** Tracks Claude compaction notice pairing and unproductive compaction loops. */
+const claudeCompactionTracker = createClaudeCompactionTracker();
 let runId: string | null = null;
 let turnId: string | null = null;
 let turnStartedInProcess = false;
@@ -956,46 +957,18 @@ function createRuntimeEventStep(
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
 
-function observeSidecarCompactionEvent(
-  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
-  event: AcpRuntimeEvent,
-  cancelTurn: (reason: string) => void,
-  state: { interrupted: boolean },
-): void {
-  if (!guard) return;
-  if (event.type === "tool_call") {
-    guard.observeProgress();
-    return;
-  }
-  if (event.type === "text_delta" && event.stream !== "thought") {
-    const banner = classifyClaudeStatusBanner(
-      event.text,
-      typeof event.messageId === "string" && event.messageId ? event.messageId : null,
-    );
-    if (banner) {
-      const trip = guard.observeBanner(banner);
-      if (trip && !state.interrupted) {
-        state.interrupted = true;
-        cancelTurn(trip.code);
-      }
-    } else if (event.text.trim().length > 0) {
-      guard.observeProgress();
-    }
-  }
-}
-
 function applySidecarCompactionTerminal(
   terminal: Record<string, unknown>,
-  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  tripped: ClaudeCompactionLoopTrip | null,
   agent: string | undefined,
   sessionFailure?: AcpxTerminalSessionFailure,
 ): Record<string, unknown> {
-  if (guard?.tripped) {
+  if (tripped) {
     return {
       status: "failed",
       error: {
-        code: guard.tripped.code,
-        message: guard.tripped.message,
+        code: tripped.code,
+        message: tripped.message,
         retryable: false,
       },
     };
@@ -1031,18 +1004,16 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
-  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
-  const compactionState = { interrupted: false };
+  let compactionInterrupted = false;
+  claudeCompactionTracker.beginTurn();
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
     for await (const event of runtimeTurn.events) {
-      observeSidecarCompactionEvent(
-        compactionGuard,
-        event,
-        (reason) => { void activeHost.interruptActiveTurn(reason).catch(() => undefined); },
-        compactionState,
-      );
       step.accept(event);
+      if (!compactionInterrupted && openParams?.agent === "claude" && claudeCompactionTracker.tripped) {
+        compactionInterrupted = true;
+        void activeHost.interruptActiveTurn(claudeCompactionTracker.tripped.code).catch(() => undefined);
+      }
     }
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
@@ -1076,7 +1047,12 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
-    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent, sessionFailure.value);
+    terminal = applySidecarCompactionTerminal(
+      terminal,
+      openParams?.agent === "claude" ? claudeCompactionTracker.tripped : null,
+      openParams?.agent,
+      sessionFailure.value,
+    );
   } catch (error) {
     terminal = {
       status: "failed",
@@ -1205,22 +1181,18 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
-  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
-  const compactionState = { interrupted: false };
+  let compactionInterrupted = false;
+  claudeCompactionTracker.beginTurn();
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
     for (; item?.type === "event"; item = await cycles.next()) {
-      observeSidecarCompactionEvent(
-        compactionGuard,
-        item.event,
-        (reason) => {
-          providerCycles?.cancel();
-          void activeHost.close({ reason }).catch(() => undefined);
-        },
-        compactionState,
-      );
       step.accept(item.event);
+      if (!compactionInterrupted && openParams?.agent === "claude" && claudeCompactionTracker.tripped) {
+        compactionInterrupted = true;
+        providerCycles?.cancel();
+        void activeHost.close({ reason: claudeCompactionTracker.tripped.code }).catch(() => undefined);
+      }
     }
     const result = item?.type === "ended" ? item.result
       : { status: "failed" as const, error: { code: CLAUDE_PROVIDER_TURN_CLOSED, message: "Claude's own turn ended without its result.", retryable: false } };
@@ -1233,7 +1205,11 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     } else {
       terminal = { status: "failed", error: result.error };
     }
-    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
+    terminal = applySidecarCompactionTerminal(
+      terminal,
+      openParams?.agent === "claude" ? claudeCompactionTracker.tripped : null,
+      openParams?.agent,
+    );
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {
@@ -1775,16 +1751,24 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
 
 /** Claude harness lifecycle text becomes a status notice, never part of the answer. */
 function claudeStatusBannerNotice(event: AcpRuntimeEvent): Record<string, unknown> | null {
-  if (initializedAgent !== "claude" || event.type !== "text_delta" || event.stream === "thought") return null;
+  if (initializedAgent !== "claude") return null;
+  if (event.type === "tool_call") {
+    claudeCompactionTracker.observeProgress();
+    return null;
+  }
+  if (event.type !== "text_delta" || event.stream === "thought") return null;
   const banner = classifyClaudeStatusBanner(event.text, typeof event.messageId === "string" && event.messageId ? event.messageId : null);
-  if (!banner) return null;
-  if (banner.phase === "running") claudeCompactionCount += 1;
+  if (!banner) {
+    if (event.text.trim().length > 0) claudeCompactionTracker.observeProgress();
+    return null;
+  }
+  const { noticeSequence } = claudeCompactionTracker.observeBanner(banner);
   return {
     type: "provider_notice",
     severity: banner.severity,
     category: banner.category,
     summary: banner.summary,
-    ...(banner.category === "context_compaction" ? { noticeKey: `compaction-${claudeCompactionCount}` } : {}),
+    ...(banner.category === "context_compaction" ? { noticeKey: `compaction-${noticeSequence}` } : {}),
     ...(banner.phase || banner.details.length > 0
       ? { details: [...(banner.phase ? [{ name: "Phase", value: banner.phase }] : []), ...banner.details] }
       : {}),

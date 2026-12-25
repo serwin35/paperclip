@@ -2067,6 +2067,13 @@ describe("resolveClaudeAcpBillingIdentity", () => {
 });
 
 describe("createClaudeAcpCompactionLoopGuard", () => {
+  it("survives a compaction longer than a minute that repeats its status banner", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    for (const text of ["Compacting...", "Compacting...", "Compacting...", "\n\nCompacting completed."]) {
+      expect(guard.observeEvent({ type: "text_delta", text, stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    }
+  });
+
   it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
     const guard = createClaudeAcpCompactionLoopGuard();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
@@ -2078,5 +2085,16 @@ describe("createClaudeAcpCompactionLoopGuard", () => {
     });
     expect(guard.isExhaustedFailureMessage?.("Prompt is too long")).toBe(true);
     expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
+  });
+
+  it("ignores 30-second in-flight Compacting... keepalives and interleaved thought chunks during a single compaction", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Thinking...", stream: "thought", tag: "agent_thought_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting completed.", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toMatchObject({
+      code: "context_window_exhausted",
+    });
   });
 });
